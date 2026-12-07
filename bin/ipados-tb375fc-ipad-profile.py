@@ -105,6 +105,18 @@ def prepare(a):
     audio_board = re.sub(r'ap$', '', a.board, flags=re.I).upper()
     replace(out / 'sysimage/select-system.py', 'Library/Audio/Tunings/D22/',
             'Library/Audio/Tunings/' + audio_board + '/')
+    # Include offline Simplified Chinese / Pinyin linguistic assets (mix2s-ios keyboard-fix-20261205).
+    replace(out / 'sysimage/select-system.py',
+            "def wanted_file(path, size):\n",
+            "CHINESE_INPUT_ASSETS = (\n"
+            "    'System/Library/LinguisticData/Info.plist',\n"
+            "    'System/Library/LinguisticData/RequiredAssets_root.bundle/',\n"
+            "    'System/Library/LinguisticData/RequiredAssets_zh.bundle/',\n"
+            "    'System/Library/LinguisticData/RequiredAssets_zh-Hans.bundle/',\n"
+            ")\n\n\n"
+            "def wanted_file(path, size):\n"
+            "    if path == CHINESE_INPUT_ASSETS[0] or path.startswith(CHINESE_INPUT_ASSETS[1:]):\n"
+            "        return True\n")
     # Keep native audio capabilities; absent haptics are omitted by the stage0 header generator.
     identity = out / 'xnuloader/mkidentity.py'
     product_anchor = "    product = {name_of(c): c for c in children['product'][1]}\n"

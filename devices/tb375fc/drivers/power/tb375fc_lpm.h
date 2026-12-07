@@ -499,6 +499,7 @@ SYSCTL_PROC(_kern, OID_AUTO, tblpm_gate, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCK
     NULL, 0, lpm_gate_sysctl, "I", "Gate unused LK clocks & SPM domains (0x01=peri,0x02=spi2,0x04=pextp,0x08=aud,0x10=adsp,0x20=mmproc)");
 
 extern int tb375fc_ufs_auto_hib_set(int level) __attribute__((weak));
+extern void tb375fc_ufs_set_awake(int awake) __attribute__((weak));
 
 static uint32_t lpm_auto = 1, lpm_auto_at_ms = 65000;
 static volatile int lpm_auto_active, lpm_worker;
@@ -520,7 +521,9 @@ lpm_set_profile(int awake)
         (void)psci_deep_idle_set(0, 0, 0);
         lpm_apply_gate(0x3du); /* 6 SPM domains OFF + unused peri/pextp gated; keep SPI2 for touch */
         tb375fc_dvfsrc_set_sleep(0);
+        if (tb375fc_ufs_set_awake) tb375fc_ufs_set_awake(1);
     } else {
+        if (tb375fc_ufs_set_awake) tb375fc_ufs_set_awake(0);
         lpm_apply_gate(0x3fu); /* also gate SPI2 (touch_thread skips SPI2 polling while locked) */
         tb375fc_dvfsrc_set_sleep(1);
         (void)psci_deep_idle_set(di_bsd_mask, di_bsd_param, di_bsd_min_us);

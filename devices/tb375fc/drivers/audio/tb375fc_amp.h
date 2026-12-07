@@ -136,6 +136,174 @@ a_dsp_image(uint8_t addr, const uint16_t *words, unsigned n, uint16_t base)
     return r;
 }
 
+static uint16_t a_init_vmax[4];
+static uint16_t a_vcalb_applied[4];
+static uint32_t a_cali_re_applied[4];
+static uint8_t a_cali_valid[4];
+static uint8_t a_crc_ok[4];
+static int8_t a_mon_cur[4] = {-1, -1, -1, -1};
+static uint16_t a_mon_vbat_mv[4];
+static int16_t a_mon_vmax_delta[4];
+
+static int
+a_dsp_read16(uint8_t addr, uint16_t dsp_reg, uint16_t *val)
+{
+    uint16_t dummy = 0;
+    int r = a_write(addr, 0x40, dsp_reg);
+    if (!r) r = a_read(addr, 0x41, val);
+    a_read(addr, 0, &dummy);
+    return r;
+}
+
+static int
+a_dsp_write16(uint8_t addr, uint16_t dsp_reg, uint16_t val)
+{
+    uint16_t dummy = 0;
+    int r = a_write(addr, 0x40, dsp_reg);
+    if (!r) r = a_write(addr, 0x41, val);
+    a_read(addr, 0, &dummy);
+    return r;
+}
+
+static int
+a_dsp_read32(uint8_t addr, uint16_t dsp_reg, uint32_t *val)
+{
+    uint16_t lo = 0, hi = 0, dummy = 0;
+    int r = a_write(addr, 0x40, dsp_reg);
+    if (!r) r = a_read(addr, 0x41, &lo);
+    if (!r) r = a_read(addr, 0x41, &hi);
+    a_read(addr, 0, &dummy);
+    if (!r) *val = (uint32_t)lo | ((uint32_t)hi << 16);
+    return r;
+}
+
+static int
+a_dsp_write32(uint8_t addr, uint16_t dsp_reg, uint32_t val)
+{
+    uint16_t dummy = 0;
+    int r = a_write(addr, 0x40, dsp_reg);
+    if (!r) r = a_write(addr, 0x41, (uint16_t)(val & 0xffffu));
+    if (!r) r = a_write(addr, 0x41, (uint16_t)(val >> 16));
+    a_read(addr, 0, &dummy);
+    return r;
+}
+
+static int
+a_set_vcalb(unsigned ch)
+{
+    uint8_t addr = 0x34 + ch;
+    uint16_t vcalb_adj = 0, i2scfg3 = 0, efrm2 = 0, efrh = 0;
+    int r = a_dsp_read16(addr, 0x9cf7, &vcalb_adj);
+    if (!r) r = a_read(addr, 0x12, &i2scfg3);
+    if (!r) r = a_read(addr, 0x79, &efrm2);
+    if (r) return r;
+    uint16_t icalk_raw = efrm2 & 0x03ffu;
+    if (icalk_raw & 0x0200u) icalk_raw |= 0xfe00u;
+    int32_t icalk = 1000 + (int16_t)icalk_raw;
+    int32_t vcalk = 0;
+    int64_t vcalb = 0;
+    if (i2scfg3 & 1u) {
+        r = a_read(addr, 0x78, &efrh);
+        if (r) return r;
+        uint16_t vcalk_raw = efrh & 0x03ffu;
+        if (vcalk_raw & 0x0200u) vcalk_raw |= 0xfe00u;
+        vcalk = 1000 + (int16_t)vcalk_raw;
+        if (vcalk <= 0) return EINVAL;
+        vcalb = (((int64_t)4096 * 16500 / 3667) * icalk / vcalk * vcalb_adj) >> 12;
+    } else {
+        uint16_t vcalk_raw = (efrm2 >> 10) & 0x003fu;
+        if (vcalk_raw & 0x0020u) vcalk_raw |= 0xffc0u;
+        vcalk = 1000 + 2 * (int16_t)vcalk_raw;
+        if (vcalk <= 0) return EINVAL;
+        vcalb = (((int64_t)4096 * 11790 / 3667) * icalk / vcalk * vcalb_adj) >> 12;
+    }
+    if (vcalb <= 0 || vcalb > 0xffff) return EINVAL;
+    r = a_dsp_write16(addr, 0x9cf7, (uint16_t)vcalb);
+    if (!r) a_vcalb_applied[ch] = (uint16_t)vcalb;
+    printf("tb375fc-amp: 0x%x vcalb vsense=%s icalk=%d vcalk=%d adj=0x%04x -> 0x%04x err=%d\n",
+        addr, (i2scfg3 & 1u) ? "ext" : "dac", icalk, vcalk, vcalb_adj, (unsigned)vcalb, r);
+    return r;
+}
+
+static int
+a_set_cali_re(unsigned ch)
+{
+    uint8_t addr = 0x34 + ch;
+    uint32_t re = a_cali_re[ch];
+    a_cali_valid[ch] = 0;
+    a_cali_re_applied[ch] = 0;
+    if (re <= 4000u || re >= 15000u) {
+        printf("tb375fc-amp: 0x%x uncalibrated (re=%u); clamping ceiling to -30 dB\n", addr, re);
+        return 0;
+    }
+    uint32_t dsp_ra = 0;
+    int r = a_dsp_read32(addr, 0x9d02, &dsp_ra);
+    if (r) return r;
+    uint32_t ra_mohm = (uint32_t)(((uint64_t)dsp_ra * 1000u) >> 12);
+    uint32_t dsp_re = (uint32_t)(((uint64_t)(re + ra_mohm) << 12) / 1000u);
+    r = a_dsp_write32(addr, 0x9d00, dsp_re);
+    if (!r) {
+        a_cali_valid[ch] = 1;
+        a_cali_re_applied[ch] = re;
+    }
+    printf("tb375fc-amp: 0x%x cali_re=%umOhm ra=%umOhm dsp_re=0x%08x err=%d\n", addr, re, ra_mohm, dsp_re, r);
+    return r;
+}
+
+static int
+a_dsp_crc_verify(unsigned ch, uint16_t ctrl)
+{
+    uint8_t addr = 0x34 + ch;
+    uint16_t r0f = 0, st = 0, chk = 0;
+    int r = a_read(addr, 0x0f, &r0f);
+    if (r) return r;
+    r = a_checked(addr, 0x0f, r0f | 0x8000u);
+    if (!r) r = a_checked(addr, 4, ctrl & ~7u);
+    IOSleep(4);
+    int ok = 0;
+    for (unsigned i = 0; !r && i < 5; i++) {
+        if (!a_read(addr, 1, &st) && (st & (1u << 12)) == 0) { ok = 1; break; }
+        IOSleep(1);
+    }
+    if (!ok) a_dsp_read16(addr, 0x83e8, &chk);
+    a_checked(addr, 0x0f, r0f & ~0x8000u);
+    a_crc_ok[ch] = (uint8_t)ok;
+    printf("tb375fc-amp: 0x%x DSP CRC=%s sysst=0x%04x chk=0x%04x\n", addr, ok ? "OK" : "FAIL", st, chk);
+    return ok ? 0 : EIO;
+}
+
+static void
+a_monitor_update_ch(unsigned ch, int initial)
+{
+    uint8_t addr = 0x34 + ch;
+    uint8_t nrows = a_mon_nrows[ch];
+    if (!nrows) return;
+    uint16_t raw = 0;
+    if (a_read(addr, 0x21, &raw)) return;
+    int mv = (int)(((uint32_t)(raw & 0x03ffu) * 6025u) / 1023u);
+    a_mon_vbat_mv[ch] = (uint16_t)mv;
+    if (initial) a_mon_cur[ch] = -1;
+    int pick = a_mon_cur[ch];
+    for (unsigned i = 0; i < nrows; i++) {
+        const struct a_mon_row *row = &a_mon_rows[ch][i];
+        if (a_mon_cur[ch] >= 0) {
+            if (mv >= row->min_mv && mv <= row->max_mv) { pick = (int)i; break; }
+        } else {
+            if (mv >= row->min_mv) { pick = (int)i; break; }
+        }
+    }
+    if (pick < 0) pick = (int)nrows - 1;
+    if (pick == a_mon_cur[ch]) return;
+    int32_t delta = a_mon_rows[ch][pick].vmax;
+    uint16_t vmax_reg = (uint16_t)((int16_t)a_init_vmax[ch] + (int16_t)delta);
+    if (!a_dsp_write16(addr, 0x9c94, vmax_reg)) {
+        a_mon_cur[ch] = (int8_t)pick;
+        a_mon_vmax_delta[ch] = (int16_t)delta;
+        printf("tb375fc-amp: 0x%x monitor vbat=%dmV row=%d vmax_delta=%d reg=0x%04x(init=0x%04x)\n",
+            addr, mv, pick, delta, vmax_reg, a_init_vmax[ch]);
+    }
+}
+
 static int
 a_profile(unsigned ch)
 {
@@ -166,6 +334,9 @@ a_profile(unsigned ch)
     if (!r && rom != 0xf7fe) r = EIO;
     if (!r) r = a_dsp_image(addr, p->fw, p->nfw, p->fwbase);
     if (!r) r = a_dsp_image(addr, p->cfg, p->ncfg, p->cfgbase);
+    if (!r) r = a_dsp_read16(addr, 0x9c94, &a_init_vmax[ch]);
+    if (!r && p->fw_ver < 2 && p->cfg_crc)
+        r = a_dsp_write32(addr, 0x9f42, p->cfg_crc);
     a_checked(addr, 0x13, dbg);
     a_checked(addr, 4, ctrl); /* restore power-down before giving reset pins back */
     printf("tb375fc-amp: Music 0x%x prepare=%s error=%d\n", addr, r ? "FAIL" : "OK", r);

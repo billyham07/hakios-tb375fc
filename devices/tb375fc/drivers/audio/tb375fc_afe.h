@@ -145,10 +145,17 @@ tbafe_test(void)
         if (!r) r = a_read(addr, 1, &st);
         printf("tb375fc-afe: amp 0x%x PLL status=%04x locked=%u error=%d\n", addr, st, (st & 0x11) == 0x11, r);
         if (mode >= 3 && !r && (st & 0x11) == 0x11) {
-            /* Start as aw883xx_device_start: AMPPD off, DSP running, clear HMUTE at -90 dB,
-             * then clear startup SYSINT; volume fades up smoothly in af_stream(). */
+            /* Start as aw883xx_device_start + buntOS 0166/0167:
+             * AMPPD on -> DSP CRC32 check -> DSP bypass -> vcalb & factory cali_re ->
+             * DSP on + WDT check -> initial VBAT Vmax limit -> clear HMUTE at -90 dB. */
             r = a_checked(addr, 4, ctrl & ~3u);
             IOSleep(2);
+            if (!r) (void)a_dsp_crc_verify(ch, ctrl);
+            if (!r) r = a_checked(addr, 4, ctrl & ~3u); /* bypass DSP for vcalb + cali_re */
+            if (!r) {
+                (void)a_set_vcalb(ch);
+                (void)a_set_cali_re(ch);
+            }
             if (!r) r = a_checked(addr, 4, ctrl & ~7u);
             IOSleep(3);
             if (!r) r = a_read(addr, 0x42, &wdt);
@@ -159,6 +166,7 @@ tbafe_test(void)
                 if (!a_read(addr, 6, &i2s)) a_checked(addr, 6, (i2s & ~0x0c00u) | 0x0400);
             }
             if (!r && wdt) {
+                a_monitor_update_ch(ch, 1); /* VBAT limit in place before any sound */
                 if (mode < 5) a_checked(addr, 5, 0x4005); /* -24 dB for sine/static test */
                 a_checked(addr, 4, ctrl & ~0x107u);
                 a_read(addr, 2, &dummy); a_read(addr, 2, &dummy); /* aw_dev_clear_int_status */

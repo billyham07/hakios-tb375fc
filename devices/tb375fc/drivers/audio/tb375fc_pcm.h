@@ -84,17 +84,26 @@ af_sink(const int16_t *frames, uint32_t count)
     return take;
 }
 
+static unsigned
+af_effective_atten(unsigned atten)
+{
+    /* buntOS 0167: stay at -30 dB (240 * 0.125 dB) or lower unless all 4 speakers have valid factory Re. */
+    if (!(a_cali_valid[0] && a_cali_valid[1] && a_cali_valid[2] && a_cali_valid[3]) && atten < 240u)
+        atten = 240u;
+    if (atten > 576u) atten = 576u;
+    return atten;
+}
+
 static void
 af_volume(unsigned below, bool muted)
 {
-    /* Development ceiling: Music minus af_atten/8 dB (default 144 = -18 dB). The HAL additionally scales PCM.
+    /* Development ceiling: Music minus af_atten/8 dB (default 144 = -18 dB, or -30 dB if uncalibrated).
      * AW88394 volume: 6dB coarse bits plus 0.125dB fine bits, shifted into SYSCTRL2.
      * Ramp in 6 dB / 1 ms steps (vendor aw_dev_fade_in/out) to prevent pop on unmute/mute. */
     lck_mtx_lock(&a_i2c_lock);
     af_last_below = below;
     af_last_muted = muted;
-    unsigned atten = af_atten;
-    if (atten > 576u) atten = 576u;
+    unsigned atten = af_effective_atten(af_atten);
     unsigned target = muted ? 720u : atten + below;
     if (target > 720u) target = 720u;
     unsigned cur = af_cur_db;
@@ -168,6 +177,24 @@ af_sysctl_iv(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int
 SYSCTL_PROC(_kern, OID_AUTO, tbamp_iv, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, af_sysctl_iv, "A", "Live AW88394 status/slot/I/V feedback for 0x34..0x37");
 
+static int
+af_sysctl_prot(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+    char buf[384];
+    unsigned ncal = a_cali_valid[0] + a_cali_valid[1] + a_cali_valid[2] + a_cali_valid[3];
+    unsigned ncrc = a_crc_ok[0] + a_crc_ok[1] + a_crc_ok[2] + a_crc_ok[3];
+    snprintf(buf, sizeof(buf),
+        "cal=%u/4 crc=%u/4 atten=%u re=[%u,%u,%u,%u] vcalb=[%04x,%04x,%04x,%04x] vbat=[%u,%u,%u,%u]mV vmax=[%d,%d,%d,%d]",
+        ncal, ncrc, af_effective_atten(af_atten),
+        a_cali_re_applied[0], a_cali_re_applied[1], a_cali_re_applied[2], a_cali_re_applied[3],
+        a_vcalb_applied[0], a_vcalb_applied[1], a_vcalb_applied[2], a_vcalb_applied[3],
+        a_mon_vbat_mv[0], a_mon_vbat_mv[1], a_mon_vbat_mv[2], a_mon_vbat_mv[3],
+        a_mon_vmax_delta[0], a_mon_vmax_delta[1], a_mon_vmax_delta[2], a_mon_vmax_delta[3]);
+    return sysctl_handle_string(oidp, buf, sizeof(buf), req);
+}
+SYSCTL_PROC(_kern, OID_AUTO, tbamp_prot, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, af_sysctl_prot, "A", "AW88394 calibration/CRC/VBAT-Vmax protection status");
+
 /* tbafe_dump=1: once, while PCM is flowing, the whole AFE block and the four amplifiers' registers,
  * in the layout of LOS's regmap/sysfs dumps (work/evidence/audio-20261116/los-playing*.txt). */
 static void
@@ -221,7 +248,7 @@ af_stream(vm_offset_t afe, vm_offset_t ring, uint64_t pa, unsigned bytes)
     unsigned nframes = bytes / 4;
     uint64_t consumed = 0, produced = AF_COLD_PREFILL, sent = 0;
     unsigned last = 0, underruns = 0, silent_frames = nframes;
-    uint64_t report_at = b_uptime_ms() + 5000, volume_at = 0;
+    uint64_t report_at = b_uptime_ms() + 5000, volume_at = 0, monitor_at = b_uptime_ms() + TBA_MON_PERIOD_MS;
     uint32_t volume_gen = 0;
     int silent_ring = 1;
     int16_t last_l = 0, last_r = 0;
@@ -315,6 +342,13 @@ af_stream(vm_offset_t afe, vm_offset_t ring, uint64_t pa, unsigned bytes)
                 printf("tb375fc-afe: volume generation=%u below=%u muted=%u\n", generation, below, muted);
             }
             volume_at = now + 200;
+        }
+        if (now >= monitor_at) {
+            lck_mtx_lock(&a_i2c_lock);
+            for (unsigned ch = 0; ch < 4 && !tb_stopping; ch++)
+                a_monitor_update_ch(ch, 0);
+            lck_mtx_unlock(&a_i2c_lock);
+            monitor_at = now + TBA_MON_PERIOD_MS;
         }
         if (now >= report_at) {
             lck_mtx_lock(&af_lock);

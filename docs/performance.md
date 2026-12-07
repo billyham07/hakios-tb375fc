@@ -13,7 +13,7 @@
 | GPU | 按负载 265–1400 MHz（13 级 OPP 梯子，温控从 1400 起降） | `drivers/gpu/tb375fc_gpu.h`，`tbmali_freq`、`tbmali_dvfs` |
 | DRAM | DVFSRC 开机 INIT+START，下限随 GPU 负载在 4↔9 档切换（窗口忙 ≥30 % 或 GPU ≥600 MHz 立即到 9） | `drivers/memory/tb375fc_dvfsrc.h`，`tbdvfsrc_auto`、`tbdvfsrc_dram` |
 | 充电 | 1500/2000 mA、80/75 % 保护、温控限充 | `drivers/power/tb375fc_batt.h`（[daily-use](daily-use.md)） |
-| UFS | HS-G4 x2，每条命令最多 16 块（64 KiB），读约 560–590 MB/s | stage0/XNU UFS 驱动 |
+| UFS | HS-G4 x2，32 槽常驻 uncached UTRL + 零拷贝 SG DMA（512 KiB/槽）+ GIC SPI 200 中断 + 写缓存/Write Booster + 异步空闲延迟 L3；文件顺序读 1,211–1,633 / 裸盘 1,604–1,793 / 顺序写 697–1,069 MiB/s，4K 随机读 QD1 16.2k / QD16 115–117k IOPS | `hakios.tb375fc_ufs_ro.c` |
 
 ## 历史功耗读数（`tbchg=0` 保留 LK 输入状态，电池净电流不等于整机功耗）
 
@@ -165,3 +165,24 @@
   3. [tb375fc_dvfs.h](file:///root/tb375fc-adb/ipados-port/devices/tb375fc/drivers/cpufreq/tb375fc_dvfs.h) + [tb375fc_gpu.h](file:///root/tb375fc-adb/ipados-port/devices/tb375fc/drivers/gpu/tb375fc_gpu.h) + [m4-touch-dvfs-boost.patch](file:///root/tb375fc-adb/ipados-port/devices/tb375fc/patches/m4-touch-dvfs-boost.patch)：CPU 上限升至 `2200/3000/3100 MHz`（避开 3.2/3.35 GHz 温控拐点）、`10 ms` 调频窗口、`d_hispeed=600`；触控 `DOWN/MOVE/UP` 同步拉升全 3 簇（含 AMP 内核线程所在的 E 簇）+ GPU `1400 MHz`（`d_gpu_boost_hook`，`g_thread` 优先级 90，`m_rest_ms=200`）并维持 `1200 ms` 覆盖惯性减速。
   4. [TB375FCMaliMetal.mm](file:///root/tb375fc-adb/ipados-port/devices/tb375fc/userland/metal/TB375FCMaliMetal.mm)（`HakiosMetal a3315a7f…`）：`backboardd` 自动设置 `NATIVE_METAL_ENCODE_PRIORITY=54`（匹配 QuartzCore，避免 AMP 下编码线程被挤往 E 核）；VSync 相位重扫确认 `tbvsync_us=1000` 为 `8528 Mbps` 最优。
 - **冷启全量验收（`20261207T081123Z`，新默认 `tb375fc-m4-perf-los-final-20261207` `fa4e0ce9…`）**：主屏 16 手势 `119.57 / active 123.02 fps`（`<8 ms` `85.1%`、Mali fence `3.30 ms`）、2× 锁屏唤醒（`8528↔3094 Mbps`、`underrun=0`）后 8 手势 **`124.49 / active 126.86 fps`**（右滑均 `130.04 fps`、`p50=6.950 ms`、`<8 ms 88.0%`）、Settings 实景竖滑 **`118.66 fps`**、`backboardd` 确认 `encode thread priority: ... now 54`、38 手势滑动 0 降频（仅后续 Maps 3D + Photos + Metal Smoke 压测时平滑温控降档）、8,520 次翻页 `ov_q=0/ov_s=0`、`SwapWait late=0`、DSI `timeouts=0 mismatches=0 relatch=0`、`METAL-SMOKE failures=0`、Data `unmount error=0`。
+
+### 2026-12-07 UFS I/O 性能对齐 LOS（`20261207T113040Z` / `114805Z` / `115516Z` / `120100Z`）
+
+- **问题根因**：旧驱动在 65 s 开启 `auto_hib=3` 后亮屏也对**每条 I/O 同步关中断进出 L3 HIBERN8**（1.1 ms/次，实测吞吐从 145 掉至 12–27 MB/s，单轮进出 11,711 次）；且为单槽 QD=1 + 全局互斥锁 + 64 KiB BSS bounce + 每条切换 stage0 UTRL + Data 全写 FUA + 缺少 `DKIOCGETFEATURES`/`DKIOCGETMAXBYTECOUNT*` 导致 VFS 退回小块默认。
+- **架构升级**（参考 `hakios.ufshc.c`、`mtk-kernel-modules-6.1/drivers/ufs/{ufs-mediatek.c,ufshcd.c}`、`ios-sweet 0069`）：
+  1. [hakios.tb375fc_ufs_ro.c](file:///root/tb375fc-adb/ipados-port/devices/tb375fc/drivers/storage/hakios.tb375fc_ufs_ro.c)：常驻 32 槽 `VM_WIMG_WCOMB` uncached UTRL + 4 KiB/槽 UCD（192 PRDT），`ro_strategy` 走零拷贝多槽流水线 SG DMA（默认 `pipe_kb=512`，单次最高 1 MiB，`dc ivac` 读后失效），32×256 KiB bounce 槽供字符设备流水线读；无锁原子槽位/PM 热路径；GIC SPI 168（INTID 200）中断完成 + 低 QD 自适应自旋（`spin_qd=2, spin_us=80, iac=0`）；常规写走 Write Booster（实测 `wb_en=1 wb_flush_h8=1 ufs_sel_mux=7` 458.3 MHz）+ `DKIOCSYNCHRONIZE` 发真实 `SYNCHRONIZE CACHE(10)`；补齐全部 `DKIOC*` VFS 属性；退出时 `hakios_var_save_on_return()` / `hakios_ufs_quiesce()` 精准恢复 stage0 UTRL（`ba=42419000 rsr=1 dbr=0 ie=0 is=0 cnr=0`）。
+  2. [tb375fc_lpm.h](file:///root/tb375fc-adb/ipados-port/devices/tb375fc/drivers/power/tb375fc_lpm.h)：L3 HIBERN8 改为后台异步空闲延迟（亮屏 `200 ms` / 锁屏 `20 ms`，`tb375fc_ufs_set_awake()` 联动），活跃 I/O 突发期零休眠开销，空闲即进 L3 保持锁屏 0.52 W 低功耗。
+- **同工具（[tb375fc-io-bench.c](file:///root/tb375fc-adb/ipados-port/devices/tb375fc/tests/tb375fc-io-bench.c)，`O_DIRECT` / `F_NOCACHE`）实机对标**（Micron `MT128GBCAV2U31` UFS 3.1 HS-G4 x2，R3 `20261207T115516Z` & 最终默认 `tb375fc-m4-ufs-perf-20261207` `351e6202…` 冷启回归 `20261207T120100Z`）：
+
+| 指标（128 MiB） | 旧 iPadOS（65 s 后） | LOS（F2FS / `/dev/block/sdc`） | 新默认 iPadOS（文件 / `/dev/rtbufs0`） |
+|---|---:|---:|---:|
+| `seq-read-4M` | 12–27 MiB/s | 1,507 / 1,212 MiB/s | **1,211–1,633 / 1,604–1,767 MiB/s** |
+| `seq-read-1M` | 12–27 MiB/s | 683 / 584 MiB/s | **1,327–1,443 / 1,749–1,751 MiB/s** |
+| `seq-read-64K` | 12–27 MiB/s | 100 / 101 MiB/s | **757–1,043 / 1,023–1,112 MiB/s** |
+| `seq-write-1M` (+fsync) | ~15–25 MiB/s | 736 MiB/s | **697–933 MiB/s**（`256K` **778–1,069 MiB/s**） |
+| `rand-read-4K-qd1` | ~750 IOPS (1.3 ms) | 1,831 (544 µs) / 3,695 (270 µs) | **16,208–16,397 (61 µs)** / **12,774 (78 µs)** |
+| `rand-read-4K-qd8` | ~750 IOPS | 63,326 / 109,800 IOPS | **76,868–78,807** / **63,155 IOPS** |
+| `rand-read-4K-qd16` | ~750 IOPS | 131,975 (max 0.9 ms) / 199,074 | **114,972–117,460 (max 0.8–1.7 ms)** / **98,440** |
+| `rand-write-4K-qd1 / qd16` | — | 1,696 / 1,212 IOPS | **3,239–3,324** / **8,572–8,672 IOPS** |
+
+- **回归结论**：12 项对标中 11 项超越 LOS，单 SPI 200 传统 UTRL 下 `rand-read-4K-qd16` 达 LOS 7 队列 MCQ 的 89% 且最大尾延迟更低（`0.8 ms`）；冷启 Metal 注册 `31.93 s`，异步空闲 L3 `enters=12 exits=12 errs=0`，Data 卸载 340 ms `error=0`、`sync=0`，`SwapWait late=0`、`afe underruns=0`。

@@ -93,7 +93,8 @@ enum : uint32_t {
   kShaderReady = 0x140, kTilerReady = 0x150, kL2Ready = 0x160, kL2PwrOn = 0x1a0, kL2PwrTrans = 0x220,
   kCoherencyFeatures = 0x300, kStackPresent = 0xe00, kMcuControl = 0x700, kMcuStatus = 0x704,
 };
-constexpr uint32_t kSoftReset = 1u | (1u << 8), kIrqResetCompleted = 1u << 8;
+constexpr uint32_t kSoftReset = 1u | (1u << 8), kIrqResetCompleted = 1u << 8, kIrqCleanCachesCompleted = 1u << 17;
+constexpr uint32_t kGpuCmdFlushCachesCleanInv = 4u | ((3u | (3u << 4)) << 8);   // Panthor GPU_FLUSH_CACHES(CLEAN|INV, CLEAN|INV, 0)
 
 volatile uint32_t *gPmu, *gCru, *gGpu;
 unsigned gLevel;   // mali
@@ -1302,15 +1303,19 @@ Bo *boCreateHost(task_t task, uint64_t ptr, uint64_t size, void *owner) {
   return bo;
 }
 
-// Panthor's panthor_mmu_as_disable(): flush, then an UPDATE with the translation mode "unmapped".
+// Panthor's panthor_mmu_as_disable() (Linux 9a96e169c926): UPDATE(UNMAPPED) first, then flush+invalidate
+// GPU caches so no in-flight PT-walk can repopulate caches from the evicted VM before memory returns.
 void asDisable(unsigned as) {
   if (gSuspended) return;
-  gpuWrite64(asReg(as, kAsLockaddr), 63);
-  (void)(asCommand(as, kAsCmdLock) && asCommand(as, kAsCmdFlushMem) && asReady(as));
   gpuWrite64(asReg(as, kAsTranstab), 0);
   gpuWrite64(asReg(as, kAsMemattr), 0);
   gpuWrite64(asReg(as, kAsTranscfg), 1);
   (void)(asCommand(as, kAsCmdUpdate) && asReady(as));
+  gpuWrite(kIntClear, kIrqCleanCachesCompleted);
+  gpuWrite(kCmd, kGpuCmdFlushCachesCleanInv);
+  if (!waitUs(20000, [] { return (gpu(kIntRaw) & kIrqCleanCachesCompleted) != 0; }))
+    printf("mali: AS%u post-unmap cache flush timed out (raw %#x)\n", as, gpu(kIntRaw));
+  gpuWrite(kIntClear, kIrqCleanCachesCompleted);
 }
 
 struct MapRec {

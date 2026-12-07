@@ -130,6 +130,11 @@ def main():
                   shlex.quote(str(userland_tree / 'xnu-env.sh')) + '; ')
         compiler = 'xnu-clang -arch arm64 -isysroot "$THEOS/sdks/iPhoneOS16.5.sdk" -O1 '
         signer = ROOT / 'work/toolchains/theos/toolchain/linux/iphone/bin/ldid'
+        # Port hakios-xnu-mtk-new 229d8934 rwtouch flick before rebuilding rwtouch from source.
+        rwtouch_src = userland_tree / 'userland/src/rwtouch.c'
+        if 'flick(' not in rwtouch_src.read_text():
+            run('rwtouch-flick-patch', ['patch', '--fuzz=0', '-p1', '-i',
+                DEVICE / 'patches/m4-rwtouch-flick.patch'], userland_tree / 'userland')
         # Rebuild rwtouch from source: upstream prebuilt/userland/rwtouch predates SAMPLE_MS=4 (hardcodes 8 ms / 125 Hz).
         probes = [
             ('tb375fc-display', DEVICE / 'tests/tb375fc-display.c', ['-framework', 'CoreFoundation'], ''),
@@ -174,6 +179,20 @@ def main():
         if hakios_prebuilt.is_symlink():
             sys.exit(f'Refusing to overwrite a prebuilt symlink: {hakios_prebuilt}')
         shutil.copy2(hakios_obj, hakios_prebuilt)
+        # Rebuild libhakios.sb.dylib with hakios-xnu-mtk-new 229d8934 SpringBoard card clip hold
+        sb_clip_src = DEVICE / 'userland/tb375fc_sb_clip_hold.c'
+        if sb_clip_src.is_file():
+            sb_obj = userland_tree / 'userland/obj/libhakios.sb.dylib'
+            sb_sources = [userland_tree / 'userland/src/inject_sb.c', sb_clip_src]
+            sb_cmd = (compiler + '-dynamiclib -install_name /redwood/lib/libhakios.sb.dylib '
+                      '-framework CoreFoundation -framework CoreGraphics -framework IOKit -framework IOSurface -lobjc '
+                      '-o ' + shlex.quote(str(sb_obj)) + ' ' + shlex.join(map(str, sb_sources)) +
+                      ' && ' + shlex.quote(str(signer)) + ' -S ' + shlex.quote(str(sb_obj)))
+            run('libhakios-sb-dylib', ['bash', '-c', prefix + sb_cmd], userland_tree)
+            sb_prebuilt = userland_tree / 'prebuilt/userland/libhakios.sb.dylib'
+            if sb_prebuilt.is_symlink():
+                sys.exit(f'Refusing to overwrite a prebuilt symlink: {sb_prebuilt}')
+            shutil.copy2(sb_obj, sb_prebuilt)
         kbd_src = DEVICE / 'userland/tb375fc_kbd_shim.c'
         if kbd_src.is_file():
             kbd_obj = userland_tree / 'userland/obj/libhakios.kbd.dylib'
@@ -278,7 +297,7 @@ def main():
                 'com.apple.nsurlsessiond com.apple.cfnetwork.cfnetworkagent com.apple.mediaparserd '
                 'com.apple.assetsd com.apple.assetsd.nebulad '
                 'com.apple.photos.ImageConversionService com.apple.photos.VideoConversionService '
-                'com.apple.pasteboard.pasted com.apple.replayd '
+                'com.apple.pasteboard.pasted com.apple.TextInput.kbd com.apple.replayd '
                 'com.apple.FileProvider com.apple.FileCoordination com.apple.mobile.installd com.apple.geod com.apple.weatherd '
                 'com.apple.managedconfiguration.profiled com.apple.revisiond com.apple.apsd '
                 'com.apple.accountsd com.apple.amsaccountsd com.apple.appstored com.apple.itunesstored com.apple.cache_delete')
@@ -449,11 +468,17 @@ def main():
     ufs_src, ufs_dst = DEVICE / 'drivers/storage/hakios.tb375fc_ufs_ro.c', XNU / 'bsd/dev/hakios.tb375fc_ufs_ro.c'
     if ufs_src.read_bytes() != ufs_dst.read_bytes():
         shutil.copy2(ufs_src, ufs_dst)
-    # Private Awinic data is generated from the device's vendor ACF, never checked into source.
+    # Private Awinic data is generated from the device's vendor ACF (+ optional factory aw_cali.bin), never checked into source.
     amp_data = XNU / 'bsd/dev/tb375fc_amp_data.inc'
     if os.environ.get('TB375FC_AUDIO_ACF'):
-        run('audio-acf', ['python3', ROOT / 'bin/tb375fc-audio-acf.py',
-                         os.environ['TB375FC_AUDIO_ACF'], '--out', amp_data])
+        acf_path = Path(os.environ['TB375FC_AUDIO_ACF'])
+        acf_cmd = ['python3', ROOT / 'bin/tb375fc-audio-acf.py', str(acf_path), '--out', amp_data]
+        cali_env = os.environ.get('TB375FC_AUDIO_CALI', '').strip()
+        if cali_env and cali_env.lower() != 'none':
+            acf_cmd += ['--cali', cali_env]
+        elif cali_env.lower() != 'none' and acf_path.with_name('aw_cali.bin').is_file():
+            acf_cmd += ['--cali', str(acf_path.with_name('aw_cali.bin'))]
+        run('audio-acf', acf_cmd)
     else:
         amp_data.write_text('#define TBA_PROFILE_AVAILABLE 0\n')
     # the watchdog driver (and the read-only SSUSB probe it includes) likewise
@@ -550,7 +575,11 @@ def main():
     stext = stubs.read_text()
     plain = 'void hakios_var_save_on_return(void) {}         /* no flash'
     if plain in stext and '__attribute__((weak)) ' + plain.split(' {}')[0] not in stext:
-        stubs.write_text(stext.replace(plain, '__attribute__((weak)) void hakios_var_save_on_return(void) {}         /* weak: hakios.tb375fc_ufs_ro.c has the real one; no flash'))
+        stext = stext.replace(plain, '__attribute__((weak)) void hakios_var_save_on_return(void) {}         /* weak: hakios.tb375fc_ufs_ro.c has the real one; no flash')
+    quiesce_plain = 'void hakios_ufs_quiesce(void) {}'
+    if quiesce_plain in stext and '__attribute__((weak)) ' + quiesce_plain not in stext:
+        stext = stext.replace(quiesce_plain, '__attribute__((weak)) ' + quiesce_plain)
+    stubs.write_text(stext)
     # with WIFI_STA but no WIFI: no stub for what hakios.apple80211.c / hakios.wlan.cpp define, and a hakios_wifi_tell
     stext = stubs.read_text()
     two = ('errno_t hakios_apple80211_ioctl(__unused u_long command, __unused void *data) { return EOPNOTSUPP; }\n'
