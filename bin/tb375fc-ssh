@@ -1,0 +1,12 @@
+#!/bin/sh
+# Shell on the running TB375FC iPadOS (resident, ipad-ssh-resident.jobs) from wo4 over Wi-Fi.
+#   bin/tb375fc-ssh                 interactive root shell (Procursus bash)
+#   bin/tb375fc-ssh uname -a        one command
+#   TB375FC_IP=... bin/tb375fc-ssh  another address (default: the DHCP lease seen so far, 192.168.20.70)
+# Client key: work/secrets/tb375fc-ssh/id_ed25519 (never in an image or repository). The host key changes
+# whenever the variant's ssh/ is regenerated, so it is pinned in a private known_hosts file, not ~/.ssh.
+cd "$(dirname "$0")/.." || exit 1
+K=work/secrets/tb375fc-ssh
+exec ssh -i "$K/id_ed25519" -o IdentitiesOnly=yes -o UserKnownHostsFile="$K/known_hosts" \
+	-o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 -o ServerAliveInterval=15 \
+	root@"${TB375FC_IP:-192.168.20.70}" "$@"

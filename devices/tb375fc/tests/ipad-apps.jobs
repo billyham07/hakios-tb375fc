@@ -1,0 +1,19 @@
+# Real application smoke test through SpringBoardServices; no manual tapping required.
+/redwood/bin/hello_dyn iPadOS automated application check
+/redwood/bin/mg_test
+/redwood/bin/battery_test
+/redwood/bin/rwtouch wait 110 button home wait 3
+/redwood/bin/app-launch app com.apple.mobiletimer
+/redwood/bin/rwtouch wait 20
+/redwood/bin/app-launch status MobileTimer
+/redwood/bin/rwtouch button home wait 3
+/redwood/bin/app-launch app com.apple.camera
+/redwood/bin/rwtouch wait 20
+/redwood/bin/app-launch status Camera
+/redwood/bin/rwtouch button home wait 3
+/redwood/bin/app-launch url prefs:root=BATTERY_USAGE
+/redwood/bin/rwtouch wait 20
+/redwood/bin/app-launch status Preferences
+/redwood/bin/app-launch status MobileTimer
+/redwood/bin/app-launch status Camera
+/redwood/bin/battery_test

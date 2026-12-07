@@ -1,0 +1,17 @@
+# Distinguish bottom-edge system gestures: App Switcher vs Home.
+# Logical 0..1 coords via rwtouch (same inject path as physical touch). Pair with tbshot=8, return >= 300.
+# Expect: short/mid up-swipe -> App Switcher; long drag toward top -> Home (SpringBoard); button home as control.
+/redwood/bin/hello_dyn iPadOS edge home vs switcher
+/redwood/bin/rwtouch wait 120 button home wait 8
+/redwood/bin/app-launch app com.apple.Preferences
+/redwood/bin/rwtouch wait 14
+# Mid swipe from very bottom: historically entered App Switcher (20261108T100936Z)
+/redwood/bin/rwtouch swipe 0.5 0.995 0.5 0.45 280 wait 16
+/redwood/bin/rwtouch button home wait 10
+/redwood/bin/app-launch app com.apple.Preferences
+/redwood/bin/rwtouch wait 12
+# Longer slower drag toward top: probe Home gesture
+/redwood/bin/rwtouch drag 0.5 0.995 0.5 0.15 700 1200 wait 18
+/redwood/bin/app-launch status Preferences
+/redwood/bin/rwtouch wait 8 button home wait 12
+/redwood/bin/app-launch status SpringBoard

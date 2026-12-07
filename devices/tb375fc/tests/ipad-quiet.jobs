@@ -1,0 +1,3 @@
+# Quiet dev rounds: audio hardware + mediaserverd stay up, no test tones; SSH only.
+/var/jb/bin/sh /var/jb/prep.sh
+/var/jb/usr/sbin/sshd -D -e -h /var/root/.ssh/ssh_host_ed25519_key -o UsePAM=no -o PasswordAuthentication=no -o PermitRootLogin=prohibit-password -o AuthorizedKeysFile=/var/root/.ssh/authorized_keys &

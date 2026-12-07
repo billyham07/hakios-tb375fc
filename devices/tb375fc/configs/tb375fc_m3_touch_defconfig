@@ -1,0 +1,3 @@
+# M3 touch: M2c APFS RAM root + NT36532 touch event device (stage0 --touch downloads firmware).
+#include tb375fc_defconfig
+CONFIG_HAKIOS_TB375FC_TOUCH=y

@@ -1,0 +1,18 @@
+# tbwifi=9: the bounded session scans once, USB supplies the PMK after READY, then joins AS9808.
+# DHCP/DNS/TLS services are included with --network. No credentials in this file.
+/redwood/bin/hello_dyn iPadOS native Wi-Fi association and network diagnostics
+/redwood/bin/rwtouch wait 95
+/redwood/bin/app-launch url prefs:root=WIFI
+/redwood/bin/rwtouch wait 40
+/redwood/bin/app-launch shot 31
+/redwood/bin/app-launch status configd
+/redwood/bin/app-launch status mDNSResponder
+/redwood/bin/app-launch net example.com
+/redwood/bin/net_test fetch https://example.com/ &
+/redwood/bin/rwtouch wait 25
+/redwood/bin/app-launch net example.com
+/redwood/bin/app-launch shot 32
+/redwood/bin/app-launch url https://example.com/
+/redwood/bin/rwtouch wait 25
+/redwood/bin/app-launch shot 33
+/redwood/bin/app-launch status SpringBoard

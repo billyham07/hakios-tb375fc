@@ -1,0 +1,9 @@
+# Bottom-edge swipe inside an app (rwtouch, same inject.c path as physical touch). tbshot=8, return 270.
+/redwood/bin/hello_dyn iPadOS bottom edge gesture check
+/redwood/bin/rwtouch wait 115 button home wait 4
+/redwood/bin/app-launch app com.apple.Preferences
+/redwood/bin/rwtouch wait 14 swipe 0.5 0.995 0.5 0.4 250 wait 14
+/redwood/bin/app-launch app com.apple.Preferences
+/redwood/bin/rwtouch wait 12 swipe 0.5 0.995 0.5 0.8 400 wait 14
+/redwood/bin/rwtouch drag 0.5 0.995 0.5 0.3 600 900 wait 14
+/redwood/bin/rwtouch button home wait 14

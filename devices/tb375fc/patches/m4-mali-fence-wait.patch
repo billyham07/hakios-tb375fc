@@ -1,0 +1,60 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -357,6 +357,7 @@
+ extern "C" int mali_fence_take(uint64_t *, unsigned) __attribute__((weak));
+ extern "C" int mali_fence_done(const uint64_t *, unsigned) __attribute__((weak));
+ extern "C" void mali_fence_describe(const uint64_t *, unsigned) __attribute__((weak));
++extern "C" int mali_fence_wait(const uint64_t *, unsigned, uint64_t) __attribute__((weak));
+ static TUNABLE(uint32_t, gTBMaliFence, "tbfb_fence", 1);
+ static TUNABLE(uint32_t, gTBFrameTimeline, "tbfb_timeline", 0);
+ static uint32_t gTBFramesShown;
+@@ -381,24 +382,41 @@
+ {
+ 	if (!gTBMaliFence || !mali_fence_take || !mali_fence_done) return true;
+ 	uint64_t began = mach_absolute_time(), ns = 0;
++	if (mali_fence_wait) {
++		while (fence->count == -1) {
++			absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
++			if (ns >= 250 * NSEC_PER_MSEC) goto timed_out;
++			fence->count = mali_fence_take(fence->entries, 24);
++			if (fence->count == -1) IODelay(10);
++		}
++		if (fence->count != 0) {
++			int r = mali_fence_wait(fence->entries, fence->count < 0 ? ~0u : (unsigned)fence->count,
++			    250 * NSEC_PER_MSEC);
++			absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
++			if (r != 1) goto timed_out;
++			if (ns >= 500 * NSEC_PER_USEC) { ++gTBMaliFenceWaits; gTBMaliFenceWaitUS += ns / NSEC_PER_USEC; }
++			return true;
++		}
++		return true;
++	}
+ 	for (;;) {
+ 		if (fence->count == -1) fence->count = mali_fence_take(fence->entries, 24);
+ 		if (fence->count == 0 || (fence->count != -1 &&
+ 		    mali_fence_done(fence->entries, fence->count < 0 ? ~0u : (unsigned)fence->count) == 1)) break;
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+-		if (ns >= 250 * NSEC_PER_MSEC) {
+-			if (++gTBMaliFenceTimeouts <= 12) {
+-				IOLog("MiniIOMobileFramebuffer: Mali fence timed out; dropping unfinished frame\n");
+-				if (mali_fence_describe && fence->count != -1)
+-					mali_fence_describe(fence->entries, fence->count < 0 ? ~0u : (unsigned)fence->count);
+-			}
+-			return false;
+-		}
++		if (ns >= 250 * NSEC_PER_MSEC) goto timed_out;
+ 		IOSleep(1);
+ 	}
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+ 	if (ns >= 500 * NSEC_PER_USEC) { ++gTBMaliFenceWaits; gTBMaliFenceWaitUS += ns / NSEC_PER_USEC; }
+ 	return true;
++timed_out:
++	if (++gTBMaliFenceTimeouts <= 12) {
++		IOLog("MiniIOMobileFramebuffer: Mali fence timed out; dropping unfinished frame\n");
++		if (mali_fence_describe && fence->count != -1)
++			mali_fence_describe(fence->entries, fence->count < 0 ? ~0u : (unsigned)fence->count);
++	}
++	return false;
+ }
+ static inline uint32_t refreshHz(void);
+ 

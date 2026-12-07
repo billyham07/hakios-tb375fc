@@ -1,0 +1,33 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -360,6 +360,19 @@
+ static TUNABLE(uint32_t, gTBMaliFence, "tbfb_fence", 1);
++static TUNABLE(uint32_t, gTBFrameTimeline, "tbfb_timeline", 0);
++static uint32_t gTBFramesShown;
++static int
++tbFrameMark(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	int tag = 0;
++	int error = sysctl_handle_int(oidp, &tag, 0, req);
++	if (error || !req->newptr) return error;
++	IOLog("tb375fc-frame: mark %d at %llu frames %u\n", tag, micros(mach_absolute_time()), gTBFramesShown);
++	return 0;
++}
++SYSCTL_PROC(_kern_hakios, OID_AUTO, tb_fb_mark, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    NULL, 0, tbFrameMark, "I", "TB375FC: bracket an on-device gesture in the USB frame timeline");
+ struct TBMaliFence {
+ 	int count;
+ 	uint64_t entries[3 * 24];
+ };
+ static uint64_t gTBMaliFenceWaits, gTBMaliFenceWaitUS, gTBMaliFenceTimeouts;
+@@ -1651,6 +1664,10 @@
+ 	fSwapsShown++;
++	gTBFramesShown++;
++	if (gTBFrameTimeline)
++		IOLog("tb375fc-frame: shown %u ready %llu shown %llu done %llu\n", swapWord(swap, SWAP_ID),
++		    micros(ready), micros(shown), micros(drawn));
+ 	if (gTouchLat) {
+ 		hakios_tl("tl: v %u ready %llu shown %llu done %llu\n", swapWord(swap, SWAP_ID), micros(ready), micros(shown),
+ 		    micros(drawn));
+ 	}
+ 	if (layers != fLayersShown) {

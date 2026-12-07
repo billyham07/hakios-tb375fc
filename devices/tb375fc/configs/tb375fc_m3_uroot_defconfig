@@ -1,0 +1,3 @@
+# M3: root filesystem read from physical UFS (APFS image inside boot_a), fixed LUN2 read window.
+#include tb375fc_defconfig
+CONFIG_HAKIOS_TB375FC_UFS_RO=y

@@ -1,0 +1,4 @@
+driver TB375FC_WDT
+    file bsd/dev/hakios.tb375fc_wdt.c
+    default n
+    help TB375FC: pet stage0's TOPRGU watchdog from a kernel thread so runs can outlast its 31 s length

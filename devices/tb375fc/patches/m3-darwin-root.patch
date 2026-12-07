@@ -1,0 +1,27 @@
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -778,7 +778,8 @@
+ 			if (data && data->getLength() >= 2 * sizeof(uintptr_t)) {
+ 				uintptr_t *ramdParms = (uintptr_t *)data->getBytesNoCopy();
+ 				if (ramdParms[1] <= (((uint64_t)UINT_MAX) << 12)) {
+-					(void)mdevadd(-1, ml_static_ptovirt(ramdParms[0]) >> 12, (unsigned int) (ramdParms[1] >> 12), 0);
++					/* TB375FC: always md1, also without an md0 (root on tbufs0; the HakiOS userland mounts md1) */
++					(void)mdevadd(1, ml_static_ptovirt(ramdParms[0]) >> 12, (unsigned int) (ramdParms[1] >> 12), 0);
+ 				}
+ 			}
+ 			regEntry->release();                                                            /* Toss the entry */
+@@ -790,7 +791,13 @@
+ //	boot_a), a BSD-only block device like md, so no IOMedia matching (rd=tbufs0).
+ //
+ #if defined(HAKIOS_TB375FC_UFS_RO) && HAKIOS_TB375FC_UFS_RO
+-	if (strcmp(rdBootVar, "tbufs0") == 0) {
++	/*
++	 * tbroot=ufs: the same, with rd= left to say md0 -- the string Darwin's launchd looks for to skip a
++	 * real device's boot tasks (HakiOS docs/ru/notes.md: with rd=md1 it ran them and stopped at keybag).
++	 */
++	static char tbroot[8];          /* static: the gotos to iofrootx above may not jump over an initialization */
++	(void)PE_parse_boot_argn("tbroot", tbroot, sizeof(tbroot));
++	if (strcmp(rdBootVar, "tbufs0") == 0 || strcmp(tbroot, "ufs") == 0) {
+ 		extern int tb375fc_ufs_ro_rootdev(dev_t *dev);
+ 		if (tb375fc_ufs_ro_rootdev(root) == 0) {
+ 			OSSafeReleaseNULL(matching);

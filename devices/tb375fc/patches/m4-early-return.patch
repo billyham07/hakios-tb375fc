@@ -1,0 +1,36 @@
+--- a/osfmk/arm64/loader_return.c	2026-11-10 10:12:27.547468708 +0800
++++ b/osfmk/arm64/loader_return.c	2026-11-10 10:12:39.123726756 +0800
+@@ -474,6 +474,33 @@
+ 	loader_return_test((void *)(uintptr_t)(as_panic ? 2 : 1));
+ }
+ 
++/*
++ * TB375FC: an early timed return asked for by a driver (the thermal guard): the same path as the timer
++ * (data volume saved, then back to the loader), from a thread call, at most once.
++ */
++void loader_return_early(const char *why);
++void
++loader_return_early(const char *why)
++{
++	static thread_call_t early;
++	static bool asked;
++	if (asked) {
++		return;
++	}
++	asked = true;
++	for (const char *c = "\n--- loader_return_early: "; *c; c++) {
++		loader_log_putc(*c);
++	}
++	for (const char *c = why ? why : "?"; *c; c++) {
++		loader_log_putc(*c);
++	}
++	loader_log_putc('\n');
++	early = thread_call_allocate(loader_return_timer, NULL);
++	if (early) {
++		thread_call_enter(early);
++	}
++}
++
+ __startup_func
+ static void
+ loader_return_timer_init(void)

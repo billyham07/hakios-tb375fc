@@ -1,0 +1,126 @@
+--- a/iokit/Kernel/MiniIOSurface.cpp	2026-11-14 19:38:56.991691231 +0800
++++ b/iokit/Kernel/MiniIOSurface.cpp	2026-11-14 19:38:57.011691687 +0800
+@@ -103,6 +103,35 @@
+ 
+ extern "C" void loader_log_line(const char *line);
+ 
++/*
++ * TB375FC: the Mali-G615 does not snoop the CPU's caches (COHERENCY_ENABLE=NONE), and surface memory is mapped
++ * write-back cacheable in the kernel and in every client. So the zeroes a surface is cleared with, and whatever a
++ * client writes, can sit in dirty lines that are written back over what the GPU wrote later, 64 bytes at a time;
++ * and a client reads its own stale lines of a surface the GPU wrote (metal-smoke: 352-3008 of 4096 pixels of a
++ * render into an imported surface stayed 0, or the 0x11 the CPU had written; m2v555-20261114/cohere2). Userland
++ * cannot help: iOS's sys_dcache_flush is a barrier alone, made for Apple's coherent GPUs. So the lines are
++ * cleaned and invalidated to the point of
++ * coherency here, where real IOSurface does its cache work: after the kernel clears memory, as a surface is made
++ * from fresh memory, and at a client's lock (to read what the GPU wrote) and read-write unlock (so the GPU reads
++ * what the client wrote).
++ */
++static uint64_t gSurfacePoCBytes, gSurfacePoCCalls;
++static void
++surfacePoC(const void *va, size_t bytes)
++{
++	if (va == NULL || bytes == 0) {
++		return;
++	}
++	uintptr_t at = (uintptr_t) va & ~(uintptr_t) 63, end = (uintptr_t) va + bytes;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (; at < end; at += 64) {
++		__asm__ volatile ("dc civac, %0" :: "r"(at) : "memory");
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	__atomic_fetch_add(&gSurfacePoCBytes, bytes, __ATOMIC_RELAXED);
++	__atomic_fetch_add(&gSurfacePoCCalls, 1, __ATOMIC_RELAXED);
++}
++
+ /* A line about a traced surface: to the loader's log too, where it outlives the kernel's own, short log. */
+ static void
+ traceLine(const char * format, ...)
+@@ -178,6 +207,7 @@
+ 		gSurfaceKept[i].busy = true;
+ 		IOLockUnlock(gSurfaceKeptLock);
+ 		bzero(memory->getBytesNoCopy(), memory->getCapacity());
++		surfacePoC(memory->getBytesNoCopy(), memory->getCapacity());
+ 		IOLockLock(gSurfaceKeptLock);
+ 		gSurfaceKept[i].busy = false;
+ 		gSurfaceKept[i].clear = true;
+@@ -189,6 +219,7 @@
+ 		gScanoutPool[i].busy = true;
+ 		IOLockUnlock(gSurfaceKeptLock);
+ 		bzero(memory->getBytesNoCopy(), memory->getCapacity());
++		surfacePoC(memory->getBytesNoCopy(), memory->getCapacity());
+ 		IOLockLock(gSurfaceKeptLock);
+ 		gScanoutPool[i].busy = false;
+ 		gScanoutPool[i].clear = true;
+@@ -274,7 +305,10 @@
+ 			    gScanoutPool[3].memory ? gScanoutPool[3].memory->getRetainCount() : 0);
+ 		IOLockUnlock(gSurfaceKeptLock);
+ 		if (memory) {
+-			if (!clear) bzero(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
++			if (!clear) {
++				bzero(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
++				surfacePoC(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
++			}
+ 			return memory;
+ 		}
+ 	}
+@@ -295,14 +329,21 @@
+ 		IOLockUnlock(gSurfaceKeptLock);
+ 		if (memory != NULL && !clear) {
+ 			bzero(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
++			surfacePoC(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
+ 		}
+ 	}
+ 	if (memory == NULL && gSurfaceScanoutBytes && bytes == gSurfaceScanoutBytes) {
+ 		memory = surfaceScanoutMemory();
++		if (memory != NULL) {
++			surfacePoC(memory->getBytesNoCopy(), memory->getCapacity());
++		}
+ 	}
+ 	if (memory == NULL) {
+ 		memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, bytes,
+ 		    PAGE_SIZE);
++		if (memory != NULL) {
++			surfacePoC(memory->getBytesNoCopy(), memory->getCapacity());
++		}
+ 	}
+ 	return memory;
+ }
+@@ -1067,7 +1108,7 @@
+ 	IOReturn trapUnlock(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
+ 	IOReturn trapDetach(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
+ 	IOReturn trapRelease(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
+-	IOReturn lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut);
++	IOReturn lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut, bool unlock = false);
+ 	IOReturn useCountCommon(uint32_t sid, uint32_t category, int delta);
+ 
+ public:
+@@ -2019,7 +2060,7 @@
+  * What matters is the seed, which tells readers that the pixels may have changed.
+  */
+ IOReturn
+-IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut)
++IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut, bool unlock)
+ {
+ 	struct minisurf_client_ref * ref;
+ 	uint32_t seed = 0;
+@@ -2033,6 +2074,10 @@
+ 			sh->seed++;
+ 		}
+ 		seed = sh->seed;
++		/* (under the lock: the surface stays while its lines are worked through) */
++		if (!unlock || !(options & kSurfaceLockReadOnly)) {
++			surfacePoC(ref->surface->kpixels, ref->surface->info.allocSize);
++		}
+ 	}
+ 	IOLockUnlock(gSurfaceLock);
+ 	if (ref == NULL) {
+@@ -2053,7 +2098,7 @@
+ IOReturn
+ IOSurfaceRootUserClient::trapUnlock(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
+ {
+-	return lockCommon((uint32_t) (uintptr_t) p1, (uint32_t) (uintptr_t) p2, (user_addr_t) (uintptr_t) p3);
++	return lockCommon((uint32_t) (uintptr_t) p1, (uint32_t) (uintptr_t) p2, (user_addr_t) (uintptr_t) p3, true);
+ }
+ 
+ /*

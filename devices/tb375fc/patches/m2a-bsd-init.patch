@@ -1,0 +1,14 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -987,6 +987,10 @@
+ 		hakios_version_init();         /* kern.hakios.version, and the version in the boot log */
+ 		hakios_input_init();           /* /dev/hakios-touch */
+ 		hakios_audio_init();           /* /dev/hakios-audio */
++#if HAKIOS_TB375FC_UFS_RO
++		extern void tb375fc_ufs_ro_init(void);
++		tb375fc_ufs_ro_init();         /* M2a fixed read-only UFS window */
++#endif
+ 		hakios_virtio_blk_init();      /* /dev/rvblk0, a disk image of the host (QEMU) */
+ 		hakios_sparse_init();          /* /dev/rsp0, part of an image too big to hold */
+ #if APFS

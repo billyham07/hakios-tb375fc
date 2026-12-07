@@ -1,0 +1,19 @@
+--- a/src/audio_plugin.c
++++ b/src/audio_plugin.c
+@@ -215,3 +215,9 @@
++#ifdef TB375FC_GENERIC_AUDIO
++#define TB375FC_AUDIO_SPEAKER_UID "TB375FC-MT6897-Speaker"
++#else
++#define TB375FC_AUDIO_SPEAKER_UID "Speaker"
++#endif
++
+ static struct device devices[] = {
+-	{ .object = OBJECT_SPEAKER, .uid = CFSTR("Speaker"), .output = OBJECT_SPEAKER_OUTPUT, .input = OBJECT_SPEAKER_INPUT,
++	{ .object = OBJECT_SPEAKER, .uid = CFSTR(TB375FC_AUDIO_SPEAKER_UID), .output = OBJECT_SPEAKER_OUTPUT, .input = OBJECT_SPEAKER_INPUT,
+ 	  .output_channels = HAKIOS_AUDIO_CHANNELS, .input_channels = 2 },
+@@ -232,1 +238,5 @@
++#ifdef TB375FC_GENERIC_AUDIO
++#define TRANSPORT_BUILT_IN      'usb '
++#else
+ #define TRANSPORT_BUILT_IN      'bltn'
++#endif

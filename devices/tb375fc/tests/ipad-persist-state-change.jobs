@@ -1,0 +1,27 @@
+# Persistent system state, round A (change): move the TV icon to the empty last slot of page 1, open Settings >
+# Display & Brightness and tap Dark. Jiggle mode by a long press on empty home space first (an icon grab alone
+# did not move it, 20261109T193806Z). Tags: 1 home before, 2 jiggle mode, 8 after the drag, 3 home after, 4 Display page,
+# 5 after tapping Dark, 6 home after, 7 home 30 s later. Build: --args "tbshot=900 tbdata=1 var_hfs=tbdata0".
+/redwood/bin/hello_dyn iPadOS persistent state: change
+/redwood/bin/app-launch mark /private/var/tb-mark
+/redwood/bin/rwtouch wait 90
+/redwood/bin/app-launch shot 1
+/redwood/bin/rwtouch button home wait 4
+/redwood/bin/rwtouch hold 0.75 0.70 2500 wait 3
+/redwood/bin/app-launch shot 2
+/redwood/bin/rwtouch drag 0.117 0.757 0.882 0.757 1500 1000 400 wait 3
+/redwood/bin/app-launch shot 8
+/redwood/bin/rwtouch button home wait 4
+/redwood/bin/app-launch shot 3
+/redwood/bin/app-launch app com.apple.Preferences
+/redwood/bin/rwtouch wait 10
+/redwood/bin/rwtouch tap 0.10 0.86 wait 4
+/redwood/bin/app-launch shot 4
+/redwood/bin/rwtouch tap 0.713 0.338 wait 4
+/redwood/bin/app-launch shot 5
+/redwood/bin/rwtouch button home wait 6
+/redwood/bin/app-launch shot 6
+/redwood/bin/app-launch status SpringBoard
+/redwood/bin/rwtouch wait 30
+/redwood/bin/app-launch shot 7
+/redwood/bin/app-launch mark /private/var/mobile/tb-mark-late

@@ -1,0 +1,7 @@
+--- a/src/audio_plugin.c
++++ b/src/audio_plugin.c
+@@ -220,2 +220,4 @@
++#ifndef TB375FC_IPAD_AUDIO
+ 	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 1 },
++#endif
+ 	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = 1 },

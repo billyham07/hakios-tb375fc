@@ -1,0 +1,18 @@
+# Persistent /private/var check (M4): HFS Plus data volume in tb_ipados via /dev/tbdata0.
+# Build with --args "tbshot=900 tbdata=1 var_hfs=tbdata0" and return >= 300. Run it twice: round N+1 must list round N's lines.
+/redwood/bin/hello_dyn iPadOS persistent /private/var round
+/redwood/bin/app-launch shot 1
+/redwood/bin/app-launch mark /private/var/tb-mark
+/redwood/bin/rwtouch wait 60
+/redwood/bin/app-launch shot 2
+/redwood/bin/rwtouch wait 60 button home wait 8
+/redwood/bin/app-launch shot 3
+/redwood/bin/app-launch status SpringBoard
+/redwood/bin/app-launch app com.apple.Preferences
+/redwood/bin/rwtouch wait 12
+/redwood/bin/app-launch shot 4
+/redwood/bin/app-launch status Preferences
+/redwood/bin/rwtouch button home wait 8
+/redwood/bin/app-launch shot 5
+/redwood/bin/app-launch mark /private/var/mobile/tb-mark-late
+/redwood/bin/app-launch status SpringBoard

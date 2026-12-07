@@ -1,0 +1,174 @@
+--- a/drm_darwin.c
++++ b/drm_darwin.c
+@@ -669,33 +669,35 @@
+    void *addr;
+    size_t size;
+    uint32_t type;
+-   int used;
++   uint32_t refs;
+ };
+ #define MAX_MAPPINGS 32768   /* one per CPU-mapped BO: the command-stream and descriptor pools are mapped, and a handle table of 16384 can hold that many */
++static pthread_mutex_t g_map_lock = PTHREAD_MUTEX_INITIALIZER;
+ static struct mapping *g_mappings;
+ static unsigned g_nmappings;
+ 
+-static int mapping_add(void *addr, size_t size, uint32_t type)
+-{
+-   pthread_mutex_lock(&g_lock);
++static int mapping_ensure_locked(void)
++{
+    if (!g_mappings) {
+       g_mappings = calloc(MAX_MAPPINGS, sizeof *g_mappings);
+-      if (!g_mappings) {
+-         pthread_mutex_unlock(&g_lock);
++      if (!g_mappings)
+          return -1;
+-      }
+-   }
++   }
++   return 0;
++}
++
++static int mapping_insert_locked(void *addr, size_t size, uint32_t type)
++{
++   if (mapping_ensure_locked() != 0)
++      return -1;
+    unsigned i = 0;
+-   while (i < g_nmappings && g_mappings[i].used)
++   while (i < g_nmappings && g_mappings[i].refs > 0)
+       i++;
+-   if (i == MAX_MAPPINGS) {
+-      pthread_mutex_unlock(&g_lock);
++   if (i == MAX_MAPPINGS)
+       return -1;
+-   }
+    if (i == g_nmappings)
+       g_nmappings++;
+    g_mappings[i] = (struct mapping){addr, size, type, 1};
+-   pthread_mutex_unlock(&g_lock);
+    return 0;
+ }
+ 
+@@ -703,7 +705,10 @@
+ #define USER_MMIO_OFFSET_64 (1ull << 56)
+ #define USER_MMIO_OFFSET_32 (1ull << 43)
+ 
+-/* os_mmap of Mesa. A buffer object: the offset is what BO_MMAP_OFFSET returned (handle << 12); the flush id page: a page of zeroes. */
++/* os_mmap of Mesa. A buffer object: the offset is what BO_MMAP_OFFSET returned (handle << 12); the flush id page: a page of zeroes.
++ * XNU IOConnectMapMemory64 returns the same task VA when multiple threads concurrently map the same IOMemoryDescriptor
++ * (e.g. concurrent PanVK VK_EXT_host_image_copy on textures suballocated from one VkDeviceMemory BO). Reference-count
++ * active mappings per handle/addr under g_map_lock so an early munmap cannot tear down another thread's live mapping. */
+ void *drm_darwin_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
+ {
+    if (!is_drm_fd(fd))
+@@ -719,55 +724,88 @@
+       return MAP_FAILED;
+    }
+    const uint32_t handle = (uint32_t)((uint64_t)offset >> 12);
+-   size_t size = 0;
+    {
+       void *host = NULL;
+       size_t host_size = 0;
+       if (host_bo_lookup(handle, &host, &host_size)) {
+-         if (host_size < length || mapping_add(host, host_size, MAPPING_HOST) != 0) {
++         if (host_size < length) {
++            errno = ENOMEM;
++            return MAP_FAILED;
++         }
++         pthread_mutex_lock(&g_map_lock);
++         for (unsigned i = 0; i < g_nmappings; i++) {
++            if (g_mappings[i].refs > 0 && g_mappings[i].type == MAPPING_HOST && g_mappings[i].addr == host) {
++               g_mappings[i].refs++;
++               pthread_mutex_unlock(&g_map_lock);
++               return host;
++            }
++         }
++         int rc = mapping_insert_locked(host, host_size, MAPPING_HOST);
++         pthread_mutex_unlock(&g_map_lock);
++         if (rc != 0) {
+             errno = ENOMEM;
+             return MAP_FAILED;
+          }
+          return host;
+       }
+    }
++   pthread_mutex_lock(&g_map_lock);
++   for (unsigned i = 0; i < g_nmappings; i++) {
++      if (g_mappings[i].refs > 0 && g_mappings[i].type == handle) {
++         if (g_mappings[i].size < length) {
++            pthread_mutex_unlock(&g_map_lock);
++            errno = ENOMEM;
++            return MAP_FAILED;
++         }
++         g_mappings[i].refs++;
++         void *existing = g_mappings[i].addr;
++         pthread_mutex_unlock(&g_map_lock);
++         return existing;
++      }
++   }
++   size_t size = 0;
+    void *p = kmap(handle, &size);
+    if (!p || size < length) {
+       if (p)
+          IOConnectUnmapMemory64(g_conn, handle, mach_task_self(), (mach_vm_address_t)(uintptr_t)p);
++      pthread_mutex_unlock(&g_map_lock);
+       errno = ENOMEM;
+       return MAP_FAILED;
+    }
+-   if (mapping_add(p, size, handle) != 0) {
++   if (mapping_insert_locked(p, size, handle) != 0) {
+       IOConnectUnmapMemory64(g_conn, handle, mach_task_self(), (mach_vm_address_t)(uintptr_t)p);
++      pthread_mutex_unlock(&g_map_lock);
+       errno = ENOMEM;
+       return MAP_FAILED;
+    }
++   pthread_mutex_unlock(&g_map_lock);
+    return p;
+ }
+ 
+ int drm_darwin_munmap(void *addr, size_t length)
+ {
+-   uint32_t type = 0;
+-   int found = 0;
+-   pthread_mutex_lock(&g_lock);
++   pthread_mutex_lock(&g_map_lock);
+    for (unsigned i = 0; i < g_nmappings; i++) {
+-      if (g_mappings[i].used && g_mappings[i].addr == addr) {
+-         type = g_mappings[i].type;
+-         g_mappings[i].used = 0;
+-         found = 1;
+-         break;
+-      }
+-   }
+-   pthread_mutex_unlock(&g_lock);
+-   if (!found)
+-      return munmap(addr, length);
+-   if (type == MAPPING_HOST)
+-      return 0;
+-   const uint64_t began = stat_now();
+-   const kern_return_t kr = IOConnectUnmapMemory64(g_conn, type, mach_task_self(), (mach_vm_address_t)(uintptr_t)addr);
+-   stat_add(STAT_UNMAP, began);
+-   return kr == KERN_SUCCESS ? 0 : -1;
++      if (g_mappings[i].refs > 0 && g_mappings[i].addr == addr) {
++         if (--g_mappings[i].refs > 0) {
++            pthread_mutex_unlock(&g_map_lock);
++            return 0;
++         }
++         const uint32_t type = g_mappings[i].type;
++         g_mappings[i].addr = NULL;
++         if (type == MAPPING_HOST) {
++            pthread_mutex_unlock(&g_map_lock);
++            return 0;
++         }
++         const uint64_t began = stat_now();
++         const kern_return_t kr = IOConnectUnmapMemory64(g_conn, type, mach_task_self(), (mach_vm_address_t)(uintptr_t)addr);
++         stat_add(STAT_UNMAP, began);
++         pthread_mutex_unlock(&g_map_lock);
++         return kr == KERN_SUCCESS ? 0 : -1;
++      }
++   }
++   pthread_mutex_unlock(&g_map_lock);
++   return munmap(addr, length);
+ }
+ 
+ /* ======================================================================================================== ioctls */

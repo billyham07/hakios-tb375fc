@@ -1,0 +1,68 @@
+{
+  "device": "tb375fc",
+  "soc": "mt6897",
+  "cpus": 1,
+  "fdt": {
+    "path": "work/evidence/20261105T073419Z/fdt.dtb",
+    "sha256": "583fb7dbb6119eb1c3c92615a2be85fc58726c7d030fb264db928c958e15f482"
+  },
+  "resources": [
+    {
+      "node": "/interrupt-controller",
+      "compatible": "arm,gic-v3",
+      "reg": [
+        "0x0",
+        "0xc400000",
+        "0x0",
+        "0x40000",
+        "0x0",
+        "0xc440000",
+        "0x0",
+        "0x200000"
+      ]
+    },
+    {
+      "node": "/soc/ufshci@112b0000",
+      "reg": [
+        "0x0",
+        "0x112b0000",
+        "0x0",
+        "0x3000"
+      ]
+    }
+  ],
+  "ufs": {
+    "UFS_RO_LUN": 2,
+    "UFS_RO_BLOCK": 4096,
+    "UFS_RO_HEAD_LBA": 8,
+    "UFS_RO_TAIL_LBA": 120,
+    "UFS_RO_TAIL_BLOCKS": 16
+  },
+  "misc_partition": {
+    "start_lun_lba": 8,
+    "size_bytes": 524288
+  },
+  "validated_stage0": {
+    "stage0/gic_return.c": "61a9e46747bf2db8b349c57098c723fd7b19fd9d8a20c80139ec51d1946784a6",
+    "stage0/ufs_ro.c": "df542b3b375621a74616d0f4a6c699d2ee573b254b2689f38874d66d4ece4d4e",
+    "stage0/ufs_ro.h": "28d2cc51a738822f3a36d18de01b41852919013f4a2786d6a2b383968897de24",
+    "stage0/xnu_boot.c": "c71bddaa28d70e9953de182701cd9b1ed1fc261b6bf689e9ae217d231ff458f2"
+  },
+  "contract": {
+    "kernel_machine": "BCM2837",
+    "stage0_variant": "ufs-link-reset-read-m1b",
+    "checkpoint": 0,
+    "rtclock": true,
+    "return_after_seconds": 8,
+    "root": "RAMDisk",
+    "display": false,
+    "input": false,
+    "xnu_block_device": false,
+    "smp": false
+  },
+  "evidence": [
+    "work/evidence/ufs-m1b-rtclock-device-20261106-1/summary.json",
+    "work/evidence/tb375fc-m2a-device-20261107-1/summary.json",
+    "docs/hardware.md"
+  ]
+}

@@ -1,0 +1,4 @@
+driver TB375FC_KEY
+    file bsd/dev/hakios.tb375fc_key.c
+    default n
+    help TB375FC single volume-down event device; explicit stage0 handoff required

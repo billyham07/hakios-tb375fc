@@ -1,0 +1,62 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -1557,6 +1557,51 @@
+ 	fStatSettled++;
+ }
+ 
++/* MT6897 scanout preparation: vendor mtk_disp_ovl.c uses L_ADDR +
++ * ADDR_MSB[3:0] for 36-bit DMA. First measure the actual IOSurface physical
++ * runs and both LK OVL halves, before changing allocation or scanout. */
++static TUNABLE(uint32_t, gTBScanout, "tbfb_scanout", 0);
++static void
++tbScanoutProbe(MiniIOSurface *s, const int32_t *src, const int32_t *dst)
++{
++	static uint32_t seen[12], count;
++	if (!gTBScanout || !s || s->info.width != gTBPanelW || s->info.height != gTBPanelH) return;
++	for (unsigned i = 0; i < count; ++i) if (seen[i] == s->sid) return;
++	if (count == 12) return;
++	seen[count++] = s->sid;
++	IOMemoryDescriptor *md = s->client ? s->client : s->memory;
++	IOByteCount start = (s->client ? 0 : PAGE_SIZE) + s->info.offset;
++	IOByteCount bytes = (IOByteCount)s->info.bytesPerRow * s->info.height;
++	IOByteCount at = start, end = start + bytes, length = 0, largest = 0;
++	uint64_t first = 0, previous = 0;
++	unsigned runs = 0;
++	bool contiguous = true;
++	while (at < end) {
++		uint64_t pa = md->getPhysicalSegment(at, &length);
++		if (!pa || !length) break;
++		if (length > end - at) length = end - at;
++		if (!runs) first = pa;
++		else if (pa != previous) contiguous = false;
++		previous = pa + length;
++		if (length > largest) largest = length;
++		++runs; at += length;
++	}
++	IOLog("tb375fc-scanout: sid=%u %ux%u fmt=%#x stride=%u client=%u bytes=%llu pa=%#llx runs=%u largest=%llu contiguous=%u complete=%u src=%d,%d,%d,%d dst=%d,%d,%d,%d\n",
++	    s->sid, s->info.width, s->info.height, s->info.pixelFormat, s->info.bytesPerRow, s->client != NULL,
++	    (uint64_t)bytes, first, runs, (uint64_t)largest, contiguous, at == end,
++	    src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3]);
++	if (count != 1) return;
++	const uint64_t blocks[] = {0x14402000, 0x14602000, 0x1440c000, 0x1460c000};
++	for (unsigned i = 0; i < 4; ++i) {
++		volatile uint32_t *r = (volatile uint32_t *)ml_io_map(blocks[i], 0x1000);
++		if (!r) continue;
++		if (i < 2)
++			IOLog("tb375fc-scanout: OVL%u en=%#x src=%#x con1=%#x size1=%#x pitch1=%#x addr1=%#x msb1=%#x smi2=%#x flow=%#x\n",
++			    i, r[0x0c/4], r[0x2c/4], r[0x50/4], r[0x58/4], r[0x64/4], r[0xf60/4], r[0xf6c/4], r[0x8f0/4], r[0x240/4]);
++		else IOLog("tb375fc-scanout: LARB%u port1=%#x\n", i == 2 ? 0 : 20, r[0x384/4]);
++	}
++}
++
+ /* A swap's surfaces onto the panel, once the GPU is done with them. */
+ void
+ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -1670,6 +1715,7 @@
+ 				fGraphics = true;
+ 				PE_initialize_console(NULL, kPEGraphicsMode);
+ 			}
++			tbScanoutProbe(s, src, dst);
+ 			drawLayer(s, src, dst);
+ 			if (layer == 0) {
+ 				recorded = s;   /* (recorded once the frame is in the panel's memory: see below) */

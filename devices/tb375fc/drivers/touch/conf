@@ -1,0 +1,10 @@
+driver TB375FC_TOUCH
+    file bsd/dev/hakios.tb375fc_touch.c
+    file iokit/Kernel/hakios.tb375fc_hid.cpp iokitcpp
+    file iokit/Kernel/hakios.tb375fc_hidevent.cpp iokitcpp
+    file iokit/Kernel/hakios.tb375fc_hidqueue.cpp iokitcpp
+    file iokit/Kernel/hakios.tb375fc_hiduc.cpp iokitcpp
+    default n
+    help TB375FC NT36532 touch over SPI2 (stage0 downloads the firmware; /chosen/tb375fc-touch): an EINT-driven
+    help resident worker (polling fallback) feeds /dev/tbtouch0 and HakiOS's 10-finger backboardd bridge, or
+    help a built-in digitizer IOHIDEventService (ios-sweet 0058 / IOHIDFamily-1915.140.3).

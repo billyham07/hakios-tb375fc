@@ -1,0 +1,4 @@
+# M3 Darwin userland: root (HakiOS system.apfs) on the UFS window in super, root.apfs as md1,
+# the kernel petting stage0's watchdog so a run can last minutes.
+#include tb375fc_m3_uroot_defconfig
+CONFIG_HAKIOS_TB375FC_WDT=y

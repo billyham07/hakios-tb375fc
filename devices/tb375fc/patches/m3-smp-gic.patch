@@ -1,0 +1,100 @@
+--- a/osfmk/arm64/gic_v3_irq.c
++++ b/osfmk/arm64/gic_v3_irq.c
+@@ -165,9 +165,7 @@
+ {
+ 	uint64_t aff0 = phys_id & 0xff, aff1 = (phys_id >> 8) & 0xff;
+ 
+-	if (gic_rtclock_return) {
+-		panic("gic: SGI outside single-CPU rtclock return contract");
+-	}
++	/* TB375FC SMP: SGIs are allowed under the rtclock return; stage0 clears SGI0/1 on return. */
+ 	__builtin_arm_wsr64("ICC_SGI1R_EL1", ((uint64_t)sgi << 24) | (aff1 << 16) | (1ULL << (aff0 & 15)));
+ 	__builtin_arm_isb(ISB_SY);
+ }
+@@ -337,7 +335,9 @@
+ 		if (intid >= GIC_INTID_SPURIOUS_MIN) {
+ 			break;
+ 		}
+-		if (gic_rtclock_return && intid != GIC_INTID_VTIMER) {
++		if (gic_rtclock_return && intid != GIC_INTID_VTIMER &&
++		    !(ml_get_cpu_count() > 1 && (intid == GIC_SGI_SIGNAL || intid == GIC_SGI_STOP))) {
++			/* (TB375FC SMP: the two inter-core SGIs are ours; stage0 clears them on return) */
+ 			/* Do not EOI/clear a foreign interrupt during panic return.
+ 			 * Stage0 will refuse its active state rather than hand it to LOS. */
+ 			panic("gic: unexpected IRQ %u in rtclock return", intid);
+@@ -445,9 +445,7 @@
+ 		return;
+ 	}
+ 	gic_v3_irq_quiesce();
+-	if (gic_rtclock_return) {
+-		panic("gic: CPU shutdown outside chain-return contract");
+-	}
++	/* TB375FC SMP: a secondary core leaving before the rtclock return (psci_smp_cpu_off()). */
+ 	gicr = gicr_cpu_base[cpu_number()];
+ 	if (gicr != 0) {
+ 		gic_write32(gicr + GICR_ICENABLER0, 0xffffffffu);
+@@ -602,7 +600,9 @@
+ 		gic_preflight();
+ 	}
+ 
+-	if (gic_return_probe || gic_timer_isolated) {
++	/* The entry contract is about the boot core stage0 snapshotted; a secondary core comes
++	 * up through PSCI with its redistributor asleep and is set up the ordinary way (TB375FC SMP). */
++	if ((gic_return_probe || gic_timer_isolated) && cpu_number() == master_cpu) {
+ 		/* No distributor/SGI/WAKER transaction. Stage0 independently
+ 		 * snapshots entry state; IRQ probe / rtclock may deliver only PPI27. */
+ 		vm_offset_t frame = gic_find_redistributor();
+@@ -612,7 +612,8 @@
+ 		    gic_read32(frame + GICR_IGRPMODR0) != 0)) {
+ 			panic("gic: unexpected Non-secure group register view");
+ 		}
+-		if (loader_stub_slot[2] != (gic_rtclock_return ? 0u : (gic_irq_probe ? 21u : 51u)) || ml_get_cpu_count() != 1 ||
++		if (loader_stub_slot[2] != (gic_rtclock_return ? 0u : (gic_irq_probe ? 21u : 51u)) ||
++		    (ml_get_cpu_count() != 1 && !gic_rtclock_return) ||
+ 		    (__builtin_arm_rsr64("DAIF") & 0x3c0) != 0x3c0 ||
+ 		    !( __builtin_arm_rsr64("ICC_SRE_EL1") & 1) ||
+ 		    (gic_read32(gicd_base + GICD_CTLR) & 0x80000012u) != 0x12 ||
+@@ -683,8 +684,9 @@
+ 
+ 		gic_write32(gicr + GICR_ICACTIVER0, sgis);
+ 		gic_write32(gicr + GICR_ICPENDR0, sgis);        /* ... or one that it never took */
+-		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_SGI_SIGNAL)) = GIC_PRIORITY_DEFAULT;
+-		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_SGI_STOP)) = GIC_PRIORITY_DEFAULT;
++		/* under timer isolation PMR is 0x90: SGIs take the timer's priority or never arrive */
++		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_SGI_SIGNAL)) = gic_timer_isolated ? 0 : GIC_PRIORITY_DEFAULT;
++		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_SGI_STOP)) = gic_timer_isolated ? 0 : GIC_PRIORITY_DEFAULT;
+ 		mine |= sgis;
+ 	}
+ 
+@@ -765,9 +767,15 @@
+ 
+ 	if (gic_rtclock_return) {
+ 		uint32_t enabled = gic_read32(gicr + GICR_ISENABLER0);
+-		if (enabled != mine || *(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) != 0 ||
++		/* boot core: exactly ours (stage0 restores its snapshot); a secondary core (TB375FC SMP,
++		 * powered off again before the return): at least ours */
++		bool boot = cpu_number() == master_cpu;
++		if ((boot ? enabled != mine : (enabled & mine) != mine) ||
++		    *(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) != 0 ||
+ 		    __builtin_arm_rsr64("ICC_PMR_EL1") != 0x90) {
+-			panic("gic: rtclock isolation readback failed");
++			panic("gic: rtclock isolation readback failed on cpu %d: enabled 0x%x mine 0x%x prio %u pmr 0x%llx",
++			    cpu_number(), enabled, mine, *(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)),
++			    __builtin_arm_rsr64("ICC_PMR_EL1"));
+ 		}
+ 		loader_log_line("gic-rtclock: normal-handler=1 probe=0 single-cpu=1 return-after=8\n");
+ 	}
+--- a/iokit/Kernel/GenericARMPE.cpp
++++ b/iokit/Kernel/GenericARMPE.cpp
+@@ -230,6 +230,11 @@
+ 		while ((obj = iter->getNextObject()) != NULL) {
+ 			IOService * nub = OSDynamicCast(IOService, obj);
+ 			int number = nub ? GenericARMCPU::cpuNumberOfNub(nub) : -1;
++			if (nub != NULL) {   /* TB375FC SMP bring-up: which /cpus nodes became which cpu */
++				IOLog("GenericARMPE: nub %s state=%d reg=%d -> cpu %d (topology %u cpus)\n", nub->getName(),
++				    nub->getProperty("state") != NULL, nub->getProperty("reg") != NULL, number,
++				    ml_get_topology_info()->num_cpus);
++			}
+ 
+ 			if (number < 0 || number >= MAX_CPUS || cpus[number] != NULL) {
+ 				continue;

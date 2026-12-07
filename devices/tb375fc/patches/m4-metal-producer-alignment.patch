@@ -1,0 +1,30 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -4066,6 +4066,13 @@
+ // shader processors count as eight cores, which only sizes MPS's kernel choices.
+ - (NSUInteger)gpuCoreCount {return 8;}
+ // A texture over a buffer starts where a linear texture may: the texel-buffer alignment the runtime answers for the linear one.
++// QuartzCore can allocate sampled buffer textures at the alignment advertised
++// here. PanVK's v7+ ordinary linear formats require a 64-byte row pitch.
++- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(NSUInteger)format {
++ uint64_t answer=0;
++ if(!nmb_device_answer(gDevice,"minimumLinearTextureAlignmentForPixelFormat:",format,&answer) || !answer)return 0;
++ return (NSUInteger)std::max<uint64_t>(64,answer);
++}
+ - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(NSUInteger)format {
+  return ((NSUInteger (*)(id,SEL,NSUInteger))objc_msgSend)(self,sel_registerName("minimumLinearTextureAlignmentForPixelFormat:"),format);
+ }
+@@ -4597,7 +4604,12 @@
+  if(!base)base=[NSObject class];
+  Class cls=objc_allocateClassPair(base,"NativeBridgeMetalDevice",0);if(!cls)return nil;
+  unsigned count=0;Method *methods=class_copyMethodList([NBDeviceMethods class],&count);
+- for(unsigned i=0;i<count;i++)class_addMethod(cls,method_getName(methods[i]),method_getImplementation(methods[i]),method_getTypeEncoding(methods[i]));
++ for(unsigned i=0;i<count;i++) {
++  const SEL sel=method_getName(methods[i]);
++  // Render server and WebKit.GPU (QuartzCore/CoreAnimation linear A8 glyph masks) need PanVK's 64-byte row pitch.
++  if(!gCountsSurfaceUse && strcmp(getprogname(),"com.apple.WebKit.GPU")!=0 && sel==sel_registerName("minimumLinearTextureAlignmentForPixelFormat:"))continue;
++  class_addMethod(cls,sel,method_getImplementation(methods[i]),method_getTypeEncoding(methods[i]));
++ }
+  free(methods);installAnswers(cls);class_addProtocol(cls,@protocol(MTLDevice));
+  // The original registration (_MTLAddDevice) asserts that a plugin's device conforms to Metal's private device protocol as well; the target's own
+  // drivers get it from their IOGPU base class. Conformance only answers conformsToProtocol:, the methods are still looked up one by one.

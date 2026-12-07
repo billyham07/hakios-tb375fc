@@ -1,0 +1,50 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -1631,11 +1631,16 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
+ 	}
+ 	fStatWaiting += mach_absolute_time() - began;
+ 	began = ready = mach_absolute_time();
++	const bool hardwarePace = tbScanoutHardwarePaced();
++	bool direct = hardwarePace && tbScanoutTry(swap, surfaces);
++	uint64_t scanUS = hardwarePace ? micros(mach_absolute_time() - ready) : 0;
++	began = mach_absolute_time();
++	const uint64_t paceStart = began;
+ 	fBeamScan = fBeamIntf != 0 ? beamNextScan(began) : 0;
+-	if (fBeamIntf != 0) {
++	if (!direct && fBeamIntf != 0) {
+ 		/* (on the panel when that scan reads it: that is the beat now, kept by the panel) */
+ 		fStatOnBeat++;
+-	} else if (gOnTheBeat) {
++	} else if (!direct && gOnTheBeat) {
+ 		uint64_t period, aim, next;
+ 
+ 		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+@@ -1660,8 +1665,14 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
+ 		}
+ 	}
+ 	shown = began;
+-	/* Publish scanout use-count before waking a producer that may recycle it. */
+-	bool direct = tbScanoutTry(swap, surfaces);
++	const uint64_t paceUS = micros(mach_absolute_time() - paceStart);
++	/* DSI EOF already paced this frame. The fallback keeps the software beat.
++	 * Publish scanout use-count before waking a producer that may recycle it. */
++	if (!hardwarePace) {
++		uint64_t scanStart = mach_absolute_time();
++		direct = tbScanoutTry(swap, surfaces);
++		scanUS = micros(mach_absolute_time() - scanStart);
++	}
+ 	/* its turn has come: the swap after it may be handed over */
+ 	IOLockLock(fSwapLock);
+ 	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+@@ -1746,9 +1757,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
+ 		IOLog("tb375fc-frame: shown %u ready %llu shown %llu done %llu\n", swapWord(swap, SWAP_ID),
+ 		    micros(ready), micros(shown), micros(drawn));
+ 	if (gTBFrameTimeline > 1)
+-		IOLog("tb375fc-frame: pipeline %u arrived %llu queued %llu picked %llu gpu %llu ready %llu shown %llu done %llu\n",
++		IOLog("tb375fc-frame: pipeline %u arrived %llu queued %llu picked %llu gpu %llu ready %llu shown %llu done %llu pace %llu scan %llu direct %u\n",
+ 		    swapWord(swap, SWAP_ID), micros(trace->arrived), micros(trace->queued), micros(trace->picked),
+-		    micros(trace->gpu), micros(ready), micros(shown), micros(drawn));
++		    micros(trace->gpu), micros(ready), micros(shown), micros(drawn), paceUS, scanUS, hardwarePace && direct);
+ 	if (gTouchLat) {
+ 		hakios_tl("tl: v %u ready %llu shown %llu done %llu\n", swapWord(swap, SWAP_ID), micros(ready), micros(shown),
+ 		    micros(drawn));

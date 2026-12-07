@@ -1,0 +1,22 @@
+--- a/osfmk/arm64/gic_v3_irq.c
++++ b/osfmk/arm64/gic_v3_irq.c
+@@ -570,7 +570,9 @@
+ 			if (gic_preflight_only || gic_return_probe || gic_irq_probe ||
+ 			    readonly_size != sizeof(uint32_t) || *(uint32_t const *)readonly_prop != 1 ||
+ 			    loader_stub_slot[2] != 0 ||
+-			    !PE_parse_boot_argn("loader_return_after", &seconds, sizeof(seconds)) || seconds != 8 ||
++			    /* any bounded timed return (was: exactly 8 s, which ruled out a userland run; the
++			     * kernel pets stage0's watchdog with TB375FC_WDT for runs past its 31 s) */
++			    !PE_parse_boot_argn("loader_return_after", &seconds, sizeof(seconds)) || seconds == 0 || seconds > 3600 ||
+ 			    PE_parse_boot_argn("bootcpu", &bootcpu, sizeof(bootcpu))) {
+ 				panic("gic: invalid single-CPU rtclock return contract");
+ 			}
+@@ -777,7 +779,7 @@
+ 			    cpu_number(), enabled, mine, *(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)),
+ 			    __builtin_arm_rsr64("ICC_PMR_EL1"));
+ 		}
+-		loader_log_line("gic-rtclock: normal-handler=1 probe=0 single-cpu=1 return-after=8\n");
++		loader_log_line("gic-rtclock: normal-handler=1 probe=0 single-cpu=1 return-after=bounded\n");
+ 	}
+ 	ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
+ 	kprintf("gic: v3, distributor %p, cpu %d's redistributor %p, virtual timer on PPI %d\n",

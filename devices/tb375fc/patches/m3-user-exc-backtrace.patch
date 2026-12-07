@@ -1,0 +1,27 @@
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1369,6 +1369,24 @@
+ 	    (unsigned long long)get_saved_state_pc(ss), (unsigned long long)get_saved_state_lr(ss),
+ 	    (unsigned long long)get_saved_state_sp(ss), (unsigned long long)get_saved_state_esr(ss),
+ 	    (unsigned long long)get_saved_state_far(ss), (unsigned)get_saved_state_cpsr(ss));
++	/*
++	 * The shared cache slide (pc - slide = the address in dyld_shared_cache_arm64) and the return
++	 * addresses of the frame-pointer chain: a trap (BRK) sits in abort()-like code, the cause is below.
++	 */
++	uint64_t fp = get_saved_state_fp(ss), frame[2], lrs[10];
++	unsigned depth = 0;
++	while (depth < 10 && fp && !(fp & 7) && copyin((user_addr_t)fp, frame, sizeof(frame)) == 0) {
++		lrs[depth++] = frame[1];
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++	printf("tb375fc-user-exc: pid %d slide 0x%x frames %u: 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n",
++	    task_pid(current_task()), current_task()->task_shared_region_slide, depth,
++	    depth > 0 ? lrs[0] : 0, depth > 1 ? lrs[1] : 0, depth > 2 ? lrs[2] : 0, depth > 3 ? lrs[3] : 0,
++	    depth > 4 ? lrs[4] : 0, depth > 5 ? lrs[5] : 0, depth > 6 ? lrs[6] : 0, depth > 7 ? lrs[7] : 0,
++	    depth > 8 ? lrs[8] : 0, depth > 9 ? lrs[9] : 0);
+ }
+ 
+ static void

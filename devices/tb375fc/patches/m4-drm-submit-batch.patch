@@ -1,0 +1,24 @@
+--- a/drm_darwin.c
++++ b/drm_darwin.c
+@@ -987,6 +987,7 @@
+    if (!g)
+       return -EINVAL;
+ 
++   int batch_started = 0;
+    for (uint32_t i = 0; i < gs->queue_submits.count; i++) {
+       struct drm_panthor_queue_submit qs;
+       ARRAY_ELEMENT(qs, gs->queue_submits, i);
+@@ -1001,8 +1002,13 @@
+       if (qs.stream_size) {
+          __asm__ volatile("dsb sy" ::: "memory");   /* the command stream and whatever it points at were written through write-combined mappings */
+          struct mali_group_submit_in in = {gs->group_handle, qs.queue_index, qs.stream_addr, qs.stream_size, qs.latest_flush};
++         /* TB375FC ABI 2: one file-input view for the entire DRM batch.
++          * Later streams may provide GPU signals needed by earlier streams. */
++         if (batch_started && g_info.abi_version >= 2)
++            in.queue |= MALI_SUBMIT_BATCH_CONTINUE;
+          struct mali_group_submit_out out = {0};
+          kern_return_t kr = kcall(MALI_GROUP_SUBMIT, &in, sizeof in, &out, sizeof out);
++         batch_started = 1;
+          if (kr != KERN_SUCCESS)
+             return -kr_errno(kr);
+          pthread_mutex_lock(&g_lock);

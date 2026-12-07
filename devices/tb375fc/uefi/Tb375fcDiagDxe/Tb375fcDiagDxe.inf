@@ -1,0 +1,36 @@
+## @file
+#  TB375FC UEFI diagnostics: watchdog lifetime, screenshots and log into mrdump.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Tb375fcDiagDxe
+  FILE_GUID      = 7E3A51C2-4B90-4D6F-A2E8-91C05F3B6D47
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = Tb375fcDiagDxeInitialize
+
+[Sources]
+  Tb375fcDiagDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+  AdvLoggerPkg/AdvLoggerPkg.dec
+
+[LibraryClasses]
+  AdvancedLoggerAccessLib
+  ArmLib
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  IoLib
+  MemoryAllocationLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Depex]
+  gEfiTimerArchProtocolGuid

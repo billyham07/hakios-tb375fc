@@ -1,0 +1,183 @@
+--- a/osfmk/arm64/gic_v3_irq.c
++++ b/osfmk/arm64/gic_v3_irq.c
+@@ -86,6 +86,12 @@
+ static bool        gic_preflight_only, gic_return_probe, gic_irq_probe;
+ static volatile uint32_t gic_probe_ticks;
+ static bool        gic_rtclock_return, gic_timer_isolated;
++/* TB375FC resident run (tbresident=1, no timed return): the timer PPI and SGIs keep priority 0,
++ * PMR opens to 0xff and drivers may attach SPIs. Each SPI's entry state is kept in its slot and
++ * put back by gic_v3_irq_quiesce() on every return path, so stage0/LK see the distributor as they left it. */
++static bool        gic_resident;
++static uint32_t    gic_resident_restored, gic_resident_was_enabled;
++#define gic_spi_refused (gic_rtclock_return && !gic_resident)
+ static uint64_t    gic_rtclock_entered, gic_rtclock_completed;
+ static bool        gic_nonsecure_access, gic_ns_group_view;
+ static vm_offset_t gicr_cpu_base[MAX_CPUS]; /* each processor's redistributor frame */
+@@ -113,6 +119,9 @@
+ 	void    *context;
+ 	uint32_t busy;                      /* handlers of it running now */
+ 	uint64_t count;
++	uint8_t  orig_priority, orig_enabled;  /* entry state, restored at quiesce (resident) */
++	uint32_t orig_config;
++	uint64_t orig_router;
+ };
+ static struct gic_spi gic_spi[GIC_SPI_MOST];
+ static decl_simple_lock_data(, gic_spi_lock);
+@@ -144,7 +153,7 @@
+ static void
+ gic_mask(uint32_t intid)
+ {
+-	if (gic_rtclock_return && intid != GIC_INTID_VTIMER) {
++	if (gic_spi_refused && intid != GIC_INTID_VTIMER) {
+ 		panic("gic: foreign interrupt mask outside rtclock return contract");
+ 	}
+ 	if (intid < 32) {
+@@ -214,7 +223,7 @@
+ void
+ gic_v3_spi_mask(uint32_t intid)
+ {
+-	if (gic_rtclock_return) {
++	if (gic_spi_refused) {
+ 		panic("gic: SPI mask outside rtclock return contract");
+ 	}
+ 	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
+@@ -226,7 +235,7 @@
+ void
+ gic_v3_spi_unmask(uint32_t intid)
+ {
+-	if (gic_rtclock_return) {
++	if (gic_spi_refused) {
+ 		panic("gic: SPI unmask outside rtclock return contract");
+ 	}
+ 	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
+@@ -247,7 +256,7 @@
+ 	struct gic_spi *slot = NULL;
+ 	uint32_t config;
+ 
+-	if (gic_rtclock_return) {
++	if (gic_spi_refused) {
+ 		panic("gic: SPI attach outside rtclock return contract");
+ 	}
+ 	if (gicd_base == 0 || intid < GIC_INTID_SPI_MIN || intid >= GIC_INTID_SPURIOUS_MIN || handler == NULL) {
+@@ -273,6 +282,10 @@
+ 	os_atomic_store(&slot->intid, intid, release);
+ 	simple_unlock(&gic_spi_lock);
+ 
++	slot->orig_enabled = (gic_read32(gicd_base + GICD_ISENABLER(intid / 32)) >> (intid % 32)) & 1;
++	slot->orig_priority = *(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(intid));
++	slot->orig_config = gic_read32(gicd_base + GICD_ICFGR(intid / 16)) & (3u << (intid % 16 * 2));
++	slot->orig_router = *(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid));
+ 	gic_v3_spi_mask(intid);
+ 	gic_write32(gicd_base + GICD_ICPENDR(intid / 32), 1u << (intid % 32));
+ 	gic_write32(gicd_base + GICD_ICACTIVER(intid / 32), 1u << (intid % 32));
+@@ -298,14 +311,14 @@
+ bool
+ gic_v3_spi_attach_allowed(void)
+ {
+-	return gicd_base != 0 && !gic_rtclock_return;
++	return gicd_base != 0 && !gic_spi_refused;
+ }
+ 
+ /* ... and gives it back: disabled, nothing pending, and no handler of it running when this returns. */
+ void
+ gic_v3_spi_detach(uint32_t intid)
+ {
+-	if (gic_rtclock_return) {
++	if (gic_spi_refused) {
+ 		panic("gic: SPI detach outside rtclock return contract");
+ 	}
+ 	gic_v3_spi_mask(intid);
+@@ -347,6 +360,7 @@
+ 			break;
+ 		}
+ 		if (gic_rtclock_return && intid != GIC_INTID_VTIMER &&
++		    !(gic_resident && intid >= GIC_INTID_SPI_MIN) &&
+ 		    !(ml_get_cpu_count() > 1 && (intid == GIC_SGI_SIGNAL || intid == GIC_SGI_STOP))) {
+ 			/* (TB375FC SMP: the two inter-core SGIs are ours; stage0 clears them on return) */
+ 			/* Do not EOI/clear a foreign interrupt during panic return.
+@@ -423,6 +437,19 @@
+ 
+ 		if (intid != 0) {
+ 			gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));
++			if (gic_resident) {
++				/* put back what the line had at attach; it stays disabled (LK boots LOS next) */
++				struct gic_spi *s = &gic_spi[i];
++				uint32_t mask = 3u << (intid % 16 * 2);
++				gic_write32(gicd_base + GICD_ICPENDR(intid / 32), 1u << (intid % 32));
++				*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(intid)) = s->orig_priority;
++				gic_write32(gicd_base + GICD_ICFGR(intid / 16), (gic_read32(gicd_base + GICD_ICFGR(intid / 16)) & ~mask) | s->orig_config);
++				*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = s->orig_router;
++				gic_resident_restored++;
++				if (s->orig_enabled) {
++					gic_resident_was_enabled++;
++				}
++			}
+ 		}
+ 	}
+ 	if (gic_active_iar[cpu] != 0) {
+@@ -432,8 +459,13 @@
+ 	}
+ 	if (gic_rtclock_return) {
+ 		char line[192];
+-		snprintf(line, sizeof(line), "gic-rtclock: entered=%llu completed=%llu unhandled=%llu single-cpu=1 dist-writes=0\n",
+-		    gic_rtclock_entered, gic_rtclock_completed, gic_unhandled_count);
++		if (gic_resident) {
++			snprintf(line, sizeof(line), "gic-rtclock: entered=%llu completed=%llu unhandled=%llu resident=1 spi-restored=%u was-enabled=%u last-unhandled=%u\n",
++			    gic_rtclock_entered, gic_rtclock_completed, gic_unhandled_count, gic_resident_restored, gic_resident_was_enabled, gic_last_unhandled);
++		} else {
++			snprintf(line, sizeof(line), "gic-rtclock: entered=%llu completed=%llu unhandled=%llu single-cpu=1 dist-writes=0\n",
++			    gic_rtclock_entered, gic_rtclock_completed, gic_unhandled_count);
++		}
+ 		loader_log_line(line);
+ 	}
+ }
+@@ -577,16 +609,19 @@
+ 		gic_rtclock_return = SecureDTGetProperty(entry, "tb375fc,rtclock-return",
+ 		    &readonly_prop, &readonly_size) == kSuccess;
+ 		if (gic_rtclock_return) {
+-			uint32_t seconds = 0, bootcpu;
++			uint32_t seconds = 0, bootcpu, resident = 0;
++			PE_parse_boot_argn("tbresident", &resident, sizeof(resident));
+ 			if (gic_preflight_only || gic_return_probe || gic_irq_probe ||
+ 			    readonly_size != sizeof(uint32_t) || *(uint32_t const *)readonly_prop != 1 ||
+ 			    loader_stub_slot[2] != 0 ||
+ 			    /* any bounded timed return (was: exactly 8 s, which ruled out a userland run; the
+ 			     * kernel pets stage0's watchdog with TB375FC_WDT for runs past its 31 s) */
+-			    !PE_parse_boot_argn("loader_return_after", &seconds, sizeof(seconds)) || seconds == 0 || seconds > 3600 ||
++			    !PE_parse_boot_argn("loader_return_after", &seconds, sizeof(seconds)) ||
++			    (seconds == 0 && resident != 1) ||
+ 			    PE_parse_boot_argn("bootcpu", &bootcpu, sizeof(bootcpu))) {
+ 				panic("gic: invalid single-CPU rtclock return contract");
+ 			}
++			gic_resident = resident == 1 && seconds == 0;
+ 		}
+ 		gic_timer_isolated = gic_irq_probe || gic_rtclock_return;
+ 		if ((gic_return_probe || gic_timer_isolated) && !gic_nonsecure_access) {
+@@ -730,7 +765,7 @@
+ 	 * waiting for an end that never comes.
+ 	 */
+ 	__builtin_arm_wsr64("ICC_AP1R0_EL1", 0);
+-	__builtin_arm_wsr64("ICC_PMR_EL1", gic_timer_isolated ? 0x90 : 0xff);
++	__builtin_arm_wsr64("ICC_PMR_EL1", (gic_timer_isolated && !gic_resident) ? 0x90 : 0xff);
+ 	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);
+ 	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);
+ 	__builtin_arm_isb(ISB_SY);
+@@ -785,12 +820,16 @@
+ 		bool boot = cpu_number() == master_cpu;
+ 		if ((boot ? enabled != mine : (enabled & mine) != mine) ||
+ 		    *(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) != 0 ||
+-		    __builtin_arm_rsr64("ICC_PMR_EL1") != 0x90) {
++		    /* resident PMR 0xff: with DS=0 a Non-secure read gives the shifted value (0xfe or
++		     * fewer implemented bits), so only the open top nibble is checked (20261110T121531Z) */
++		    (gic_resident ? (__builtin_arm_rsr64("ICC_PMR_EL1") & 0xf0) != 0xf0 :
++		    __builtin_arm_rsr64("ICC_PMR_EL1") != 0x90)) {
+ 			panic("gic: rtclock isolation readback failed on cpu %d: enabled 0x%x mine 0x%x prio %u pmr 0x%llx",
+ 			    cpu_number(), enabled, mine, *(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)),
+ 			    __builtin_arm_rsr64("ICC_PMR_EL1"));
+ 		}
+-		loader_log_line("gic-rtclock: normal-handler=1 probe=0 single-cpu=1 return-after=bounded\n");
++		loader_log_line(gic_resident ? "gic-rtclock: normal-handler=1 probe=0 resident-spi=1 pmr=0xff\n" :
++		    "gic-rtclock: normal-handler=1 probe=0 timer-and-sgi-only=1\n");
+ 	}
+ 	ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
+ 	kprintf("gic: v3, distributor %p, cpu %d's redistributor %p, virtual timer on PPI %d\n",

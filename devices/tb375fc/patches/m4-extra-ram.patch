@@ -1,0 +1,456 @@
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -361,8 +361,114 @@
+ 	vm_size_t len;
+ } ptov_table_entry;
+ 
+-#define PTOV_TABLE_SIZE 8
++#define PTOV_TABLE_SIZE 16
+ SECURITY_READ_ONLY_LATE(static ptov_table_entry)        ptov_table[PTOV_TABLE_SIZE];
++
++/*
++ * TB375FC (MT6897) extra discontiguous System RAM ranges outside the primary
++ * 4 GiB [0x130000000, 0x230000000) window, verified against /proc/iomem and
++ * los.dts (clear of all 45 mblocks, Linux Image/DTB, Android initrd
++ * 0x66f00000..0x68feff79, CONNSYS/Wi-Fi EMI/DMA, and LK framebuffer).
++ */
++struct tb375fc_ram_range {
++	pmap_paddr_t pa;
++	vm_size_t    len;
++};
++static const struct tb375fc_ram_range tb375fc_extra_ram[] = {
++	{ 0x048c00000ULL, 0x1e200000ULL }, /* 482 MiB: above BL31, below initrd 0x66f00000 */
++	{ 0x069000000ULL, 0x06e00000ULL }, /* 110 MiB: above initrd, below dice 0x6fffe000 */
++	{ 0x075000000ULL, 0x07000000ULL }, /* 112 MiB: between tee & adsp */
++	{ 0x080200000ULL, 0x0ca00000ULL }, /* 202 MiB: above mm_ccu, below consys */
++	{ 0x090000000ULL, 0x0f000000ULL }, /* 240 MiB: between apu & sspm */
++	{ 0x0a0000000ULL, 0x1ea00000ULL }, /* 490 MiB: between sspm & vcp */
++	{ 0x0c0000000ULL, 0x38000000ULL }, /* 896 MiB: between atf-log & adsp_shared */
++	{ 0x100000000ULL, 0x2fe00000ULL }, /* 766 MiB: above framebuffer, below 0x12ffb0000 */
++	{ 0x230000000ULL, 0x0bc00000ULL }, /* 188 MiB: high tail before security_tee_ree 0x23bc00000 */
++};
++#define TB375FC_EXTRA_RAM_COUNT (sizeof(tb375fc_extra_ram) / sizeof(tb375fc_extra_ram[0]))
++SECURITY_READ_ONLY_LATE(static boolean_t) tb375fc_extra_ram_active = FALSE;
++SECURITY_READ_ONLY_LATE(static uint64_t)  tb375fc_extra_ram_total = 0;
++
++extern void vm_page_release_extra_range(ppnum_t start, ppnum_t end);
++
++bool tb375fc_pa_is_managed(pmap_paddr_t pa);
++boolean_t tb375fc_isphysmem(uint64_t pa);
++pmap_paddr_t tb375fc_vm_first_phys(pmap_paddr_t def_first);
++pmap_paddr_t tb375fc_vm_last_phys(pmap_paddr_t def_last);
++unsigned int tb375fc_extra_ram_pages(void);
++
++boolean_t
++tb375fc_isphysmem(uint64_t pa)
++{
++	if ((pa >= gPhysBase) && ((pa - gPhysBase) < gPhysSize)) {
++		return TRUE;
++	}
++	if (!tb375fc_extra_ram_active) {
++		return FALSE;
++	}
++	for (unsigned i = 0; i < TB375FC_EXTRA_RAM_COUNT; i++) {
++		if ((pa >= tb375fc_extra_ram[i].pa) &&
++		    (pa < (tb375fc_extra_ram[i].pa + tb375fc_extra_ram[i].len))) {
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
++
++bool
++tb375fc_pa_is_managed(pmap_paddr_t pa)
++{
++	if (!tb375fc_extra_ram_active) {
++		return true;
++	}
++	if ((pa >= gPhysBase) && (pa < avail_end)) {
++		return true;
++	}
++	for (unsigned i = 0; i < TB375FC_EXTRA_RAM_COUNT; i++) {
++		if ((pa >= tb375fc_extra_ram[i].pa) &&
++		    (pa < (tb375fc_extra_ram[i].pa + tb375fc_extra_ram[i].len))) {
++			return true;
++		}
++	}
++	return false;
++}
++
++pmap_paddr_t
++tb375fc_vm_first_phys(pmap_paddr_t def_first)
++{
++	if (!tb375fc_extra_ram_active) {
++		return def_first;
++	}
++	pmap_paddr_t lo = def_first;
++	for (unsigned i = 0; i < TB375FC_EXTRA_RAM_COUNT; i++) {
++		if (tb375fc_extra_ram[i].pa < lo) {
++			lo = tb375fc_extra_ram[i].pa;
++		}
++	}
++	return lo;
++}
++
++pmap_paddr_t
++tb375fc_vm_last_phys(pmap_paddr_t def_last)
++{
++	if (!tb375fc_extra_ram_active) {
++		return def_last;
++	}
++	pmap_paddr_t hi = def_last;
++	for (unsigned i = 0; i < TB375FC_EXTRA_RAM_COUNT; i++) {
++		pmap_paddr_t end = tb375fc_extra_ram[i].pa + tb375fc_extra_ram[i].len;
++		if (end > hi) {
++			hi = end;
++		}
++	}
++	return hi;
++}
++
++unsigned int
++tb375fc_extra_ram_pages(void)
++{
++	return tb375fc_extra_ram_active ? (unsigned int)atop(tb375fc_extra_ram_total) : 0;
++}
+ SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;
+ 
+ 
+@@ -1513,6 +1619,91 @@
+ 	++ptov_index;
+ }
+ 
++static void
++arm_vm_map_phys_range(vm_offset_t start_va, pmap_paddr_t start_pa, vm_size_t len, int pte_prot_APX)
++{
++	vm_offset_t cur_va = start_va;
++	pmap_paddr_t cur_pa = start_pa;
++	vm_size_t rem = len;
++
++	assert(!kva_active);
++	assert((cur_va & ARM_PGMASK) == 0);
++	assert((cur_pa & ARM_PGMASK) == 0);
++	assert((rem & ARM_PGMASK) == 0);
++
++	while (rem > 0) {
++		if (((cur_va & ARM_TT_L2_OFFMASK) == 0) &&
++		    ((cur_pa & ARM_TT_L2_OFFMASK) == 0) &&
++		    (rem >= ARM_TT_L2_SIZE)) {
++			tt_entry_t *tte2 = arm_kva_to_tte(cur_va);
++			tt_entry_t tmplate = (cur_pa & ARM_TTE_BLOCK_L2_MASK) | ARM_TTE_TYPE_BLOCK
++			    | ARM_TTE_VALID | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_NX | ARM_TTE_BLOCK_PNX
++			    | ARM_TTE_BLOCK_AP(pte_prot_APX) | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY)
++			    | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITEBACK);
++#if __ARM_KERNEL_PROTECT__
++			tmplate |= ARM_TTE_BLOCK_NG;
++#endif
++			*tte2 = tmplate;
++			cur_va += ARM_TT_L2_SIZE;
++			cur_pa += ARM_TT_L2_SIZE;
++			rem -= ARM_TT_L2_SIZE;
++		} else {
++			vm_offset_t l2_va = cur_va & ~ARM_TT_L2_OFFMASK;
++			vm_offset_t l2_end = l2_va + ARM_TT_L2_SIZE;
++			tt_entry_t *tte2 = arm_kva_to_tte(l2_va);
++			pt_entry_t *ppte;
++
++			if (ARM_TTE_TYPE_TABLE == ((*tte2) & ARM_TTE_TYPE_MASK)) {
++				ppte = (pt_entry_t *)phystokv((*tte2) & ARM_TTE_TABLE_MASK);
++			} else {
++				ppte = (pt_entry_t *)alloc_ptpage(FALSE);
++				bzero(ppte, ARM_PGBYTES);
++				*tte2 = pa_to_tte(kvtophys((vm_offset_t)ppte)) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
++			}
++			while ((rem > 0) && (cur_va < l2_end)) {
++				unsigned idx = (unsigned)((cur_va & ARM_TT_L3_INDEX_MASK) >> ARM_TT_L3_SHIFT);
++				pt_entry_t ptmp = cur_pa | ARM_PTE_AF | ARM_PTE_SH(SH_OUTER_MEMORY) | ARM_PTE_TYPE
++				    | ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DEFAULT)
++				    | ARM_PTE_AP(pte_prot_APX) | ARM_PTE_NX | ARM_PTE_PNX;
++#if __ARM_KERNEL_PROTECT__
++				ptmp |= ARM_PTE_NG;
++#endif
++				ppte[idx] = ptmp;
++				cur_va += ARM_PGBYTES;
++				cur_pa += ARM_PGBYTES;
++				rem -= ARM_PGBYTES;
++			}
++		}
++	}
++}
++
++static void
++arm_vm_physmap_map_extra(ptov_table_entry *temp_ptov_table, pmap_paddr_t pa, vm_size_t len, int pte_prot_APX)
++{
++	if (__improbable(ptov_index >= PTOV_TABLE_SIZE)) {
++		panic("%s: PTOV table limit exceeded; pa = 0x%llx, size = 0x%llx", __func__,
++		    (unsigned long long)pa, (unsigned long long)len);
++	}
++	assert((pa & ARM_PGMASK) == 0);
++	temp_ptov_table[ptov_index].pa = pa;
++	if (ptov_index == 0) {
++		temp_ptov_table[ptov_index].va = physmap_base;
++	} else {
++		temp_ptov_table[ptov_index].va = temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len;
++	}
++	vm_map_address_t orig_offset = pa & ARM_TT_TWIG_OFFMASK;
++	vm_map_address_t new_offset = temp_ptov_table[ptov_index].va & ARM_TT_TWIG_OFFMASK;
++	if (new_offset < orig_offset) {
++		temp_ptov_table[ptov_index].va += (orig_offset - new_offset);
++	} else if (new_offset > orig_offset) {
++		temp_ptov_table[ptov_index].va = ROUND_TWIG(temp_ptov_table[ptov_index].va) + orig_offset;
++	}
++	assert((temp_ptov_table[ptov_index].va & ARM_PGMASK) == 0);
++	temp_ptov_table[ptov_index].len = round_page(len);
++	arm_vm_map_phys_range(temp_ptov_table[ptov_index].va, pa, temp_ptov_table[ptov_index].len, pte_prot_APX);
++	++ptov_index;
++}
++
+ #if XNU_MONITOR
+ 
+ SECURITY_READ_ONLY_LATE(static boolean_t) keep_linkedit = FALSE;
+@@ -1602,6 +1793,13 @@
+ 	arm_vm_physmap_slide(temp_ptov_table, (args->topOfKernelData - gPhysBase + gVirtBase),
+ 	    real_avail_end - args->topOfKernelData, AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); // rest of physmem
+ 
++	if (tb375fc_extra_ram_active) {
++		for (unsigned i = 0; i < TB375FC_EXTRA_RAM_COUNT; i++) {
++			arm_vm_physmap_map_extra(temp_ptov_table,
++			    tb375fc_extra_ram[i].pa, tb375fc_extra_ram[i].len, AP_RWNA);
++		}
++	}
++
+ 	assert((temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len) <= physmap_end);
+ 
+ 	// Sort in descending order of segment length.  LUT traversal is linear, so largest (most likely used)
+@@ -1634,6 +1832,19 @@
+ 
+ 	ml_static_mfree(phystokv(gPhysBase), segLOWEST - gVirtBase);
+ 
++	if (tb375fc_extra_ram_active) {
++		unsigned int extra_pages = 0;
++		for (unsigned i = 0; i < TB375FC_EXTRA_RAM_COUNT; i++) {
++			ppnum_t s = (ppnum_t)atop(tb375fc_extra_ram[i].pa);
++			ppnum_t e = (ppnum_t)atop(tb375fc_extra_ram[i].pa + tb375fc_extra_ram[i].len);
++			vm_page_release_extra_range(s, e);
++			extra_pages += (e - s);
++		}
++		printf("tb375fc-mem: released %u extra pages (%llu MiB across %u ranges)\n",
++		    extra_pages, (unsigned long long)(tb375fc_extra_ram_total >> 20),
++		    (unsigned)TB375FC_EXTRA_RAM_COUNT);
++	}
++
+ 	/*
+ 	 * KTRR support means we will be mucking with these pages and trying to
+ 	 * protect them; we cannot free the pages to the VM if we do this.
+@@ -1846,7 +2057,21 @@
+ 	 */
+ 	gPhysSize = mem_size = ((gPhysBase + args->memSize) & ~PAGE_MASK) - gPhysBase;
+ 
+-	mem_actual = args->memSizeActual ? args->memSizeActual : mem_size;
++	{
++		uint32_t extra_en = 1;
++		(void)PE_parse_boot_argn("tbextramem", &extra_en, sizeof(extra_en));
++		if (extra_en && gPhysBase == 0x130000000ULL && gPhysSize == 0x100000000ULL) {
++			uint64_t total = 0;
++			for (unsigned i = 0; i < TB375FC_EXTRA_RAM_COUNT; i++) {
++				total += tb375fc_extra_ram[i].len;
++			}
++			tb375fc_extra_ram_total = total;
++			tb375fc_extra_ram_active = TRUE;
++			mem_size += total;
++		}
++	}
++
++	mem_actual = args->memSizeActual ? (args->memSizeActual + tb375fc_extra_ram_total) : mem_size;
+ 
+ 	if ((memory_size != 0) && (mem_size > memory_size)) {
+ 		mem_size = memory_size;
+@@ -1886,7 +2111,7 @@
+ 	physmap_end = physmap_base + real_phys_size;
+ #else
+ 	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
+-	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
++	physmap_end = physmap_base + real_phys_size + tb375fc_extra_ram_total + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
+ #endif // ARM_LARGE_MEMORY
+ #endif
+ 
+@@ -1954,7 +2179,7 @@
+ 	cpu_tte = (tt_entry_t *)alloc_ptpage(TRUE);
+ 	cpu_ttep = kvtophys((vm_offset_t)cpu_tte);
+ 	bzero(cpu_tte, ARM_PGBYTES);
+-	avail_end = gPhysBase + mem_size;
++	avail_end = gPhysBase + gPhysSize;
+ 	assert(!(avail_end & PAGE_MASK));
+ 
+ #if KASAN
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -2180,6 +2180,11 @@
+ 	 * pp_attr_table, etc). This function will use `avail_start` to allocate
+ 	 * space for these data structures.
+ 	 */
++	extern pmap_paddr_t tb375fc_vm_first_phys(pmap_paddr_t def_first);
++	extern pmap_paddr_t tb375fc_vm_last_phys(pmap_paddr_t def_last);
++	vm_first_phys = tb375fc_vm_first_phys(gPhysBase);
++	vm_last_phys = tb375fc_vm_last_phys(trunc_page(avail_end));
++
+ 	pmap_data_bootstrap();
+ 
+ 	/**
+@@ -2206,8 +2211,8 @@
+ 
+ 	memset((char *)phystokv(pmap_struct_start), 0, avail_start - pmap_struct_start);
+ 
+-	vm_first_phys = gPhysBase;
+-	vm_last_phys = trunc_page(avail_end);
++	vm_first_phys = tb375fc_vm_first_phys(gPhysBase);
++	vm_last_phys = tb375fc_vm_last_phys(trunc_page(avail_end));
+ 
+ 	queue_init(&map_pmap_list);
+ 	queue_enter(&map_pmap_list, kernel_pmap, pmap_t, pmaps);
+@@ -2687,7 +2692,7 @@
+ 	 *	structures for pages we allocate to be page tables in
+ 	 *	pmap_expand().
+ 	 */
+-	_vm_object_allocate(mem_size, pmap_object);
++	_vm_object_allocate(vm_last_phys - vm_first_phys, pmap_object);
+ 	pmap_object->copy_strategy = MEMORY_OBJECT_COPY_NONE;
+ 
+ 	/*
+--- a/osfmk/arm/pmap/pmap_data.c
++++ b/osfmk/arm/pmap/pmap_data.c
+@@ -631,7 +631,7 @@
+ 	vm_size_t ptd_root_table_size = num_ptd_pages * PAGE_SIZE;
+ 
+ 	/* Number of VM pages that span all of kernel-managed memory. */
+-	const unsigned int npages = (unsigned int)atop(mem_size);
++	const unsigned int npages = (unsigned int)atop(vm_last_phys - vm_first_phys);
+ 
+ 	/* The pv_head_table and pp_attr_table both have one entry per VM page. */
+ 	const vm_size_t pp_attr_table_size = npages * sizeof(pp_attr_t);
+@@ -1222,7 +1222,7 @@
+ 	vm_object_lock(pmap_object);
+ 	while (mem != VM_PAGE_NULL) {
+ 		const vm_object_offset_t offset =
+-		    (vm_object_offset_t) ((ptoa(VM_PAGE_GET_PHYS_PAGE(mem))) - gPhysBase);
++		    (vm_object_offset_t) ((ptoa(VM_PAGE_GET_PHYS_PAGE(mem))) - vm_first_phys);
+ 
+ 		vm_page_insert_wired(mem, pmap_object, offset, VM_KERN_MEMORY_PTE);
+ 		m_prev = mem;
+@@ -1545,7 +1545,7 @@
+ 		 * Remove the page from the pmap's VM object and return it back to the
+ 		 * VM's global free list of pages.
+ 		 */
+-		mem = vm_page_lookup(pmap_object, (pa - gPhysBase));
++		mem = vm_page_lookup(pmap_object, (pa - vm_first_phys));
+ 		assert(mem != VM_PAGE_NULL);
+ 		assert(VM_PAGE_WIRED(mem));
+ 		vm_page_lock_queues();
+--- a/osfmk/arm/pmap/pmap_data.h
++++ b/osfmk/arm/pmap/pmap_data.h
+@@ -71,10 +71,15 @@
+  *
+  * @param pa The physical address to check.
+  */
++extern bool tb375fc_pa_is_managed(pmap_paddr_t pa);
++
+ static inline bool
+ pa_valid(pmap_paddr_t pa)
+ {
+-	return (pa >= vm_first_phys) && (pa < vm_last_phys);
++	if ((pa < vm_first_phys) || (pa >= vm_last_phys)) {
++		return false;
++	}
++	return tb375fc_pa_is_managed(pa);
+ }
+ 
+ /**
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -1091,7 +1091,8 @@
+ 	 */
+ 
+ 	if (vm_page_bucket_count == 0) {
+-		unsigned int npages = pmap_free_pages();
++		extern unsigned int tb375fc_extra_ram_pages(void);
++		unsigned int npages = pmap_free_pages() + tb375fc_extra_ram_pages();
+ 
+ 		vm_page_bucket_count = 1;
+ 		while (vm_page_bucket_count < npages) {
+@@ -1713,6 +1714,22 @@
+ 	}
+ }
+ 
++void
++vm_page_release_extra_range(
++	ppnum_t start,
++	ppnum_t end)
++{
++	if (end <= start) {
++		return;
++	}
++	vm_page_create(start, end);
++	unsigned int count = (unsigned int)(end - start);
++	vm_page_lockspin_queues();
++	vm_page_wire_count -= count;
++	vm_page_wire_count_initial -= count;
++	vm_page_unlock_queues();
++}
++
+ 
+ /*
+  *	vm_page_hash:
+--- a/osfmk/arm64/caches_asm.s
++++ b/osfmk/arm64/caches_asm.s
+@@ -450,14 +450,9 @@
+ LEXT(invalidate_icache)
+ 	cmp     w2, #0								// Is it physical?
+ 	b.eq	Lcall_invalidate_worker
+-	adrp	x2, _gPhysBase@page
+-	add		x2, x2, _gPhysBase@pageoff
+-	ldr		x2, [x2]
+-	sub		x0, x0, x2
+-	adrp	x2, _gVirtBase@page
+-	add		x2, x2, _gVirtBase@pageoff
+-	ldr		x2, [x2]
+-	add		x0, x0, x2
++	stp		x1, lr, [sp, #-16]!
++	bl		EXT(phystokv)
++	ldp		x1, lr, [sp], #16
+ Lcall_invalidate_worker:
+ 	b		EXT(InvalidatePoU_IcacheRegion)
+ 
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -289,7 +289,11 @@
+  */
+ extern unsigned long            gVirtBase, gPhysBase, gPhysSize;
+ 
+-#define isphysmem(a)            (((vm_address_t)(a) - gPhysBase) < gPhysSize)
++#ifdef __cplusplus
++extern "C"
++#endif
++extern boolean_t                tb375fc_isphysmem(uint64_t pa);
++#define isphysmem(a)            tb375fc_isphysmem((uint64_t)(a))
+ #define physmap_enclosed(a)     isphysmem(a)
+ 
+ /*
+--- a/iokit/Kernel/IOLib.cpp
++++ b/iokit/Kernel/IOLib.cpp
+@@ -713,6 +713,7 @@
+ 
+ #if __arm64__
+ extern unsigned long gPhysBase, gPhysSize;
++extern "C" uint64_t tb375fc_vm_last_phys(uint64_t def_last);
+ #endif
+ 
+ mach_vm_address_t
+@@ -760,7 +761,7 @@
+ 
+ 		if (!contiguous) {
+ #if __arm64__
+-			if (maxPhys >= (mach_vm_address_t)(gPhysBase + gPhysSize)) {
++			if (maxPhys >= (mach_vm_address_t)tb375fc_vm_last_phys(gPhysBase + gPhysSize)) {
+ 				maxPhys = 0;
+ 			} else
+ #endif

@@ -1,0 +1,130 @@
+--- a/iokit/Kernel/MiniIOSurface.h
++++ b/iokit/Kernel/MiniIOSurface.h
+@@ -167,6 +167,7 @@
+ bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+ MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
+ void            MiniIOSurfaceDrop(MiniIOSurface * surface);
++void            MiniIOSurfaceUse(MiniIOSurface * surface, int delta);
+ /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */
+ mach_port_name_t MiniIOSurfaceMakeSendRight(task_t task, MiniIOSurface * surface);
+ 
+--- a/iokit/Kernel/MiniIOSurface.cpp
++++ b/iokit/Kernel/MiniIOSurface.cpp
+@@ -971,6 +971,22 @@
+ 	IOLockUnlock(gSurfaceLock);
+ }
+ 
++/* Upstream hakios-xnu-mtk-new: count queued swap surfaces in use so CoreAnimation
++ * allocates/picks another swapchain surface instead of drawing over a queued or
++ * scanned-out surface during page swipes. */
++void
++MiniIOSurfaceUse(MiniIOSurface * s, int delta)
++{
++	if (s == NULL) return;
++	IOLockLock(gSurfaceLock);
++	if (delta > 0 || s->useCount[0] != 0) {
++		s->useCount[0] += delta;
++		s->shared()->useCount = (uint64_t)s->useCount[1] << 32 | s->useCount[0];
++		__asm__ volatile("dmb ish" ::: "memory");
++	}
++	IOLockUnlock(gSurfaceLock);
++}
++
+ MiniIOSurface *
+ MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat)
+ {
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -211,8 +211,16 @@
+ static uint32_t gShownSurface;
+ SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_surface, CTLFLAG_RD | CTLFLAG_LOCKED, &gShownSurface, 0, "the IOSurface last put on the panel");
+ 
+-#define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
+-static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
++#define SWAP_QUEUE              3                       /* frames that may wait for the panel at most (fb_queue) */
++static TUNABLE(uint32_t, gQueue, "fb_queue", 3);
++/* Upstream hakios-xnu-mtk-new: hold useCount[0] on queued swap surfaces from SwapEnd
++ * until show() completes (where direct scanout takes over via MiniIOSurfaceScanoutHold). */
++static TUNABLE(uint32_t, gSwapInUse, "fb_inuse", 1);
++SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_inuse, CTLFLAG_RD | CTLFLAG_LOCKED, &gSwapInUse, 0,
++    "count queued swap surfaces in use (1=prevent frontbuffer/queue overwrite)");
++static uint32_t gTBScanCurrentSid;
++static uint64_t gSwapOverlapQueued, gSwapOverlapScanout;
++static uint32_t gSwapOverlapLogs;
+ static inline unsigned
+ swapQueue(void)
+ {
+@@ -508,6 +516,7 @@
+ 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
+ 	TBMaliFence fSwapMaliFence[SWAP_QUEUE];
+ 	TBFrameTrace fSwapTrace[SWAP_QUEUE];
++	bool            fSwapHeldInUse[SWAP_QUEUE];
+ 	unsigned        fSwapFirst, fSwapsWaiting;
+ 	/*
+ 	 * ... and not whenever the GPU happens to be done, but on a beat of the refresh rate
+@@ -1501,10 +1510,33 @@
+ 
+ 	memcpy(fSwap[slot], swap, SWAP_SIZE);
+ 	fSwapMaliFence[slot] = fence;
++	const bool holdUse = gSwapInUse != 0;
++	fSwapHeldInUse[slot] = holdUse;
++	const uint32_t scanSid = __atomic_load_n(&gTBScanCurrentSid, __ATOMIC_ACQUIRE);
+ 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+ 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+ 
+-		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
++		MiniIOSurface * s = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
++		fSwapSurfaces[slot][layer] = s;
++		if (layer == 0 && s != NULL) {
++			bool inQueued = false;
++			for (unsigned k = 0; k < fSwapsWaiting; k++) {
++				MiniIOSurface * q = fSwapSurfaces[(fSwapFirst + k) % SWAP_QUEUE][0];
++				if (q != NULL && q->sid == sid) { inQueued = true; break; }
++			}
++			bool inScan = (scanSid != 0 && scanSid == sid);
++			if (inQueued) gSwapOverlapQueued++;
++			if (inScan) gSwapOverlapScanout++;
++			if ((inQueued || inScan) && gSwapOverlapLogs < 16) {
++				gSwapOverlapLogs++;
++				IOLog("MiniIOMobileFramebuffer: swap %u overlaps surface %u (queued=%u scanout=%u wait=%u use0=%u inuse=%u)\n",
++				    swapWord(swap, SWAP_ID), sid, inQueued ? 1u : 0u, inScan ? 1u : 0u,
++				    fSwapsWaiting, s->useCount[0], holdUse ? 1u : 0u);
++			}
++		}
++		if (holdUse && s != NULL) {
++			MiniIOSurfaceUse(s, 1);
++		}
+ 	}
+ 	fSwapTrace[slot] = {arrived, mach_absolute_time(), 0, 0};
+ 	fSwapsWaiting++;
+@@ -1567,6 +1598,7 @@
+ 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
+ 		TBMaliFence fence = fSwapMaliFence[fSwapFirst];
+ 		TBFrameTrace trace = fSwapTrace[fSwapFirst];
++		const bool heldInUse = fSwapHeldInUse[fSwapFirst];
+ 		IOLockUnlock(fSwapLock);
+ 		trace.picked = mach_absolute_time();
+ 		bool complete = tbMaliFenceWait(&fence);
+@@ -1588,6 +1620,9 @@
+ 		 */
+ 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+ 			if (surfaces[layer] != NULL) {
++				if (heldInUse) {
++					MiniIOSurfaceUse(surfaces[layer], -1);
++				}
+ 				MiniIOSurfaceDrop(surfaces[layer]);
+ 				surfaces[layer] = NULL;
+ 			}
+@@ -1848,8 +1883,10 @@
+ 		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
+ 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
+ 		    fStatHeld, fStatLost, fStatSwapsLate, fStatSettled, fStatScansMissed, fStatScans);
+-		IOLog("MiniIOMobileFramebuffer: Mali fence waits %llu total %llu us timeouts %llu\n",
+-		    gTBMaliFenceWaits, gTBMaliFenceWaitUS, gTBMaliFenceTimeouts);
++		IOLog("MiniIOMobileFramebuffer: Mali fence waits %llu total %llu us timeouts %llu inuse=%u ov_q=%llu ov_s=%llu sids=%u,%u,%u,%u\n",
++		    gTBMaliFenceWaits, gTBMaliFenceWaitUS, gTBMaliFenceTimeouts,
++		    gSwapInUse, gSwapOverlapQueued, gSwapOverlapScanout,
++		    fStatSurfaces[0], fStatSurfaces[1], fStatSurfaces[2], fStatSurfaces[3]);
+ 		fStatScans = fStatScansMissed = 0;
+ 		fStatSwapsLate = 0;
+ 		for (different = 0; different < 8 && fStatSurfaces[different] != 0; different++) {

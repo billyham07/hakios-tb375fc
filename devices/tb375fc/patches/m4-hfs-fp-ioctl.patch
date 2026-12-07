@@ -1,0 +1,28 @@
+--- a/bsd/hfs/hfs_readwrite.c
++++ b/bsd/hfs/hfs_readwrite.c
+@@ -3072,8 +3072,25 @@
+ 	case FSIOC_CAS_BSDFLAGS:
+ 		return hfs_cas_bsdflags(hfsmp, vp, ap);
+ 
++	/* TB375FC: APFS FileProvider compatibility on HFSX /private/var.
++	 * _fpfs_fgetfileattrs calls APFSIOC_GET_PARENT_SYNCROOT (0x40084a4a) and
++	 * fails hard on ENOTTY; other APFS 'J' fsctls (_fpfs_pkg_dirstat,
++	 * _fpfs_is_evictable) explicitly treat ENOTSUP (45) as unsupported-ok. */
++	case 0x40084a4a: /* APFSIOC_GET_PARENT_SYNCROOT */
++		*(uint64_t *)ap->a_data = 0;
++		return 0;
++
++	case 0x40044a48: /* APFSIOC_GET_SYNCROOT */
++		*(uint32_t *)ap->a_data = 0;
++		return 0;
++
++	case 0x80084a02: /* APFSIOC_SET_DIR_STATS (_fpfs_pkg_enable_dirstat expects 0 or EINVAL) */
++		return (EINVAL);
++
+ 	default:
++		if (((ap->a_command >> 8) & 0xff) == 'J')
++			return (ENOTSUP);
+ 		return (ENOTTY);
+ 	}
+ 
+ 	return 0;

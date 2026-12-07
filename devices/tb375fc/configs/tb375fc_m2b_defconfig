@@ -1,0 +1,2 @@
+#include tb375fc_defconfig
+CONFIG_HAKIOS_TB375FC_KEY=y

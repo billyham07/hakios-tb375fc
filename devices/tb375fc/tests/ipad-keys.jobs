@@ -1,0 +1,22 @@
+# Hardware keys path (2026-11-10): tags 1 home ~120 s; kernel volume-up x3 (tbkeys_test=127, ~127.0-128.6 s) -> 2 at ~129.4 s;
+# 3 after injected volume-down; 4 after injected lock (display off / locked); 5 after a second lock press (wake: lock screen);
+# 6 after home (unlock), 7 home settled. Injected = rwtouch writes HAKIOS_BUTTON_* records (same path as the kernel driver).
+/redwood/bin/hello_dyn iPadOS hardware keys
+/redwood/bin/rwtouch wait 90
+/redwood/bin/app-launch shot 1
+/redwood/bin/rwtouch wait 5.6
+/redwood/bin/app-launch shot 2
+/redwood/bin/rwtouch wait 3
+/redwood/bin/rwtouch button voldown 120 wait 0.4
+/redwood/bin/app-launch shot 3
+/redwood/bin/rwtouch wait 3
+/redwood/bin/rwtouch button lock 120 wait 3
+/redwood/bin/app-launch shot 4
+/redwood/bin/rwtouch button lock 120 wait 2
+/redwood/bin/app-launch shot 5
+/redwood/bin/rwtouch button home 120 wait 3
+/redwood/bin/app-launch shot 6
+/redwood/bin/rwtouch wait 4
+/redwood/bin/app-launch shot 7
+/redwood/bin/app-launch status SpringBoard
+/redwood/bin/app-launch status backboardd

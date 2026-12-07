@@ -1,0 +1,20 @@
+--- a/osfmk/arm64/gic_v3_irq.c
++++ b/osfmk/arm64/gic_v3_irq.c
+@@ -290,6 +290,17 @@
+ 	return KERN_SUCCESS;
+ }
+ 
++/*
++ * Whether gic_v3_spi_attach() may be called at all: not under the bounded rtclock return (the
++ * devloop's timed return to LOS), whose contract is no distributor writes and only the timer PPI
++ * and the two SGIs (PMR 0x90); an attach there panics (TB375FC SSUSB, 20261109T222930Z).
++ */
++bool
++gic_v3_spi_attach_allowed(void)
++{
++	return gicd_base != 0 && !gic_rtclock_return;
++}
++
+ /* ... and gives it back: disabled, nothing pending, and no handler of it running when this returns. */
+ void
+ gic_v3_spi_detach(uint32_t intid)

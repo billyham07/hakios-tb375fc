@@ -1,0 +1,37 @@
+# Minimal RAM-disk kernel for the existing TB375FC stage0 return contract.
+# No G85, Qualcomm, physical display/input/storage, virtio or SMP drivers.
+#include common_defconfig
+#include open.config
+#include mt6897.config
+CONFIG_DEVICE="tb375fc"
+CONFIG_FIRMWARE="none"
+# CONFIG_UFS is not set
+# CONFIG_UFS_WRITE is not set
+# CONFIG_VAR_STORE is not set
+# CONFIG_TOUCHSCREEN is not set
+# CONFIG_VIRTIO_NET is not set
+# CONFIG_HAKIOS_GOODIX is not set
+# CONFIG_HAKIOS_BUTTONS is not set
+# CONFIG_HAKIOS_UFS is not set
+# CONFIG_HAKIOS_ADRENO is not set
+# CONFIG_HAKIOS_CAMERA is not set
+# CONFIG_HAKIOS_TORCH is not set
+# CONFIG_HAKIOS_HAPTIC is not set
+# CONFIG_HAKIOS_ADSP is not set
+# CONFIG_HAKIOS_SPEAKER is not set
+# CONFIG_HAKIOS_SOUND is not set
+# CONFIG_HAKIOS_MIC is not set
+# CONFIG_HAKIOS_BATTERY is not set
+# CONFIG_HAKIOS_CPUFREQ is not set
+# CONFIG_HAKIOS_THERMAL is not set
+# CONFIG_HAKIOS_PMIC is not set
+# CONFIG_HAKIOS_BATTGUARD is not set
+# CONFIG_HAKIOS_SOCINFO is not set
+# CONFIG_HAKIOS_WIFI is not set
+# CONFIG_HAKIOS_BT is not set
+# CONFIG_HAKIOS_QMI is not set
+# CONFIG_HAKIOS_MODEM is not set
+# CONFIG_HAKIOS_VIRTIO_SOUND is not set
+# CONFIG_HAKIOS_VIRTIO_INPUT is not set
+# CONFIG_HAKIOS_VIRTIO_NET is not set
+# CONFIG_HAKIOS_VIRTIO_BLK is not set

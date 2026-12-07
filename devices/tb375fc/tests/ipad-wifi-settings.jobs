@@ -1,0 +1,9 @@
+# Native Settings flow: no private credential provisioning.
+/var/jb/bin/sh /var/jb/prep.sh
+/var/jb/usr/sbin/sshd -D -e -h /var/root/.ssh/ssh_host_ed25519_key -o UsePAM=no -o PasswordAuthentication=no -o PermitRootLogin=prohibit-password -o AuthorizedKeysFile=/var/root/.ssh/authorized_keys &
+/redwood/bin/rwtouch wait 120 button home wait 2
+/redwood/bin/app-launch url prefs:root=WIFI
+/redwood/bin/rwtouch wait 30
+/redwood/bin/app-launch shot 61
+/redwood/bin/rwtouch wait 40
+/redwood/bin/app-launch shot 62

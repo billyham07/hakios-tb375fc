@@ -1,0 +1,75 @@
+--- a/iokit/Kernel/MiniIOSurface.cpp
++++ b/iokit/Kernel/MiniIOSurface.cpp
+@@ -214,6 +214,35 @@
+ 	    gSurfaceScanoutBytes, (1ULL << 36) - 1);
+ }
+ 
++/* Live client mappings, protected by gSurfaceLock. The mapping itself owns
++ * its descriptor; records disappear before the corresponding map is released.
++ * Unlike a physical-page lookup this also covers scattered ordinary surfaces. */
++struct surface_host_range {
++	task_t task;
++	IOMemoryMap *map;
++	surface_host_range *next;
++};
++static surface_host_range *gSurfaceHostRanges;
++
++extern "C" IOMemoryDescriptor *
++MiniIOSurfaceRetainHostMemory(task_t task, uint64_t address, uint64_t bytes)
++{
++	if (!task || !bytes || address + bytes < address || !gSurfaceLock)
++		return NULL;
++	IOMemoryDescriptor *result = NULL;
++	IOLockLock(gSurfaceLock);
++	for (surface_host_range *r = gSurfaceHostRanges; r; r = r->next) {
++		uint64_t base = r->map->getVirtualAddress(), length = r->map->getLength();
++		if (r->task != task || address < base || bytes > length || address - base > length - bytes)
++			continue;
++		result = r->map->getMemoryDescriptor();
++		result->retain(); /* independent of the new VA descriptor Mali prepares */
++		break;
++	}
++	IOLockUnlock(gSurfaceLock);
++	return result;
++}
++
+ /* Memory for a surface: the state page and `bytes` after it, all zeroes. */
+ static IOBufferMemoryDescriptor *
+ surfaceMemory(vm_size_t bytes)
+@@ -1001,6 +1030,7 @@
+ 	MiniIOSurface * surface;                /* held */
+ 	IOMemoryMap *   map;                    /* the whole of it in the client's address space */
+ 	IOMemoryMap *   pixelMap;               /* ... the pixels, where those are another client's memory */
++	surface_host_range *hostRange;          /* original allocation for external GPU imports */
+ 	uint32_t        use[2];                 /* what this client added to the use counts */
+ 	bool            detached;               /* the client let go of it and will release shortly */
+ };
+@@ -1149,10 +1179,17 @@
+ 		IOLog("MiniIOSurface: cannot map surface %u (%u bytes) into the client\n", surface->sid, surface->info.allocSize);
+ 		return NULL;
+ 	}
++	surface_host_range *range = IONew(surface_host_range, 1);
++	if (!range) { map->release(); return NULL; }
++	range->task = fTask;
++	range->map = map;
++	range->next = gSurfaceHostRanges;
++	gSurfaceHostRanges = range;
+ 	ref = &fRefs[fRefCount++];
+ 	bzero(ref, sizeof(*ref));
+ 	ref->surface = surface;
+ 	ref->map = map;
++	ref->hostRange = range;
+ 	if (surface->client != NULL && surface->clientTask != fTask) {
+ 		ref->pixelMap = surface->client->createMappingInTask(fTask, 0, kIOMapAnywhere);
+ 	}
+@@ -1169,6 +1206,10 @@
+ 		s->useCount[c] -= ref->use[c];
+ 	}
+ 	s->shared()->useCount = (uint64_t) s->useCount[1] << 32 | s->useCount[0];
++	surface_host_range **link = &gSurfaceHostRanges;
++	while (*link && *link != ref->hostRange) link = &(*link)->next;
++	if (*link) { *link = ref->hostRange->next; IODelete(ref->hostRange, surface_host_range, 1); }
++	ref->hostRange = NULL;
+ 	OSSafeReleaseNULL(ref->map);
+ 	OSSafeReleaseNULL(ref->pixelMap);
+ 	*ref = fRefs[--fRefCount];

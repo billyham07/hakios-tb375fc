@@ -1,0 +1,54 @@
+--- a/iokit/Kernel/MiniIOSurface.cpp
++++ b/iokit/Kernel/MiniIOSurface.cpp
+@@ -183,6 +183,18 @@
+ 	MiniIOSurfaceClearKept();
+ }
+ 
++/* OVL has no scatter/gather: reserve the full-screen IOSurfaces before the
++ * render server fragments memory. Mali imports these exact pages, so both
++ * engines see one allocation (not a second scanout copy). */
++static vm_size_t gSurfaceScanoutBytes;
++static IOBufferMemoryDescriptor *
++surfaceScanoutMemory(void)
++{
++	return IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone,
++	    gSurfaceScanoutBytes, (1ULL << 36) - 1);
++}
++
+ /* Memory for a surface: the state page and `bytes` after it, all zeroes. */
+ static IOBufferMemoryDescriptor *
+ surfaceMemory(vm_size_t bytes)
+@@ -209,6 +221,9 @@
+ 			bzero(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
+ 		}
+ 	}
++	if (memory == NULL && gSurfaceScanoutBytes && bytes == gSurfaceScanoutBytes) {
++		memory = surfaceScanoutMemory();
++	}
+ 	if (memory == NULL) {
+ 		memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, bytes,
+ 		    PAGE_SIZE);
+@@ -862,6 +877,22 @@
+ 
+ 	gSurfaceLock = IOLockAlloc();
+ 	gSurfaceKeptLock = IOLockAlloc();
++	unsigned scanout = 0, width = 0, height = 0;
++	PE_parse_boot_argn("tbfb_scanout", &scanout, sizeof(scanout));
++	PE_parse_boot_argn("fbwidth", &width, sizeof(width));
++	PE_parse_boot_argn("fbheight", &height, sizeof(height));
++	if (scanout >= 2 && width == 2944 && height == 1840 && gSurfaceKeptLock) {
++		gSurfaceScanoutBytes = PAGE_SIZE + round_page((vm_size_t)width * 4 * height);
++		for (unsigned i = 0; i < SURFACE_KEPT; ++i) {
++			IOBufferMemoryDescriptor *md = surfaceScanoutMemory();
++			if (!md) break;
++			gSurfaceKept[i].memory = md;
++			gSurfaceKept[i].clear = true;
++			gSurfaceKept[i].since = mach_absolute_time();
++			IOLog("tb375fc-scanout: reserved surface %u bytes=%llu pa=%#llx\n", i,
++			    (uint64_t)gSurfaceScanoutBytes, (uint64_t)md->getPhysicalSegment(0, NULL));
++		}
++	}
+ 	if (!PE_parse_boot_arg_str("surftrace_of", gSurfaceTraceOf, sizeof(gSurfaceTraceOf))) {
+ 		gSurfaceTraceOf[0] = 0;
+ 	}

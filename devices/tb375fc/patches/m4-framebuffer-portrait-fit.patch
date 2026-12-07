@@ -1,0 +1,104 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -279,6 +279,77 @@
+ 	*y = (uint32_t)((uint64_t)(py - gTBViewY) * 65535 / (gTBViewH - 1));
+ 	return inside;
+ }
++/*
++ * TB375FC (m4-framebuffer-portrait-fit): a layer whose surface is portrait (width < height) sent to the
++ * whole of a landscape display is the boot UI (ProgressUI's Apple logo) drawn for a portrait iPad. Scaling
++ * it to the display multiplies its aspect by (W/H)^2 -- the flat logo. tbfb_portrait=1 (default) scales it
++ * uniformly to cover the display (centre kept, top/bottom cut), 2 fits it (pillarbox), 0 stretches (old).
++ * Every distinct (surface size, source, destination) a layer was drawn with is counted for
++ * tb375fc_framebuffer_report() (kern.tbshot_now), since the boot-time swap traces are cut from the log.
++ */
++static TUNABLE(uint32_t, gTBPortrait, "tbfb_portrait", 1);
++struct TBDrawKind { uint32_t sw, sh; int32_t src[4], dst[4]; uint32_t count, first, last, fitted; };
++static TBDrawKind gTBKinds[12];
++static uint32_t gTBKindsLost;
++static void
++tb_note_draw(uint32_t surfW, uint32_t surfH, const int32_t * src, const int32_t * dst, bool fitted)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	uint32_t now = (uint32_t) (ns / NSEC_PER_SEC);
++	for (unsigned i = 0; i < sizeof(gTBKinds) / sizeof(gTBKinds[0]); i++) {
++		TBDrawKind * k = &gTBKinds[i];
++		if (k->count == 0) {
++			k->sw = surfW; k->sh = surfH;
++			memcpy(k->src, src, sizeof(k->src)); memcpy(k->dst, dst, sizeof(k->dst));
++			k->first = now;
++		} else if (k->sw != surfW || k->sh != surfH || memcmp(k->src, src, sizeof(k->src)) ||
++		    memcmp(k->dst, dst, sizeof(k->dst))) {
++			continue;
++		}
++		k->count++; k->last = now; k->fitted += fitted;
++		return;
++	}
++	gTBKindsLost++;
++}
++/* kern.hakios.tb_fb_kinds: the same table as text, for a job to print into the console tail */
++static int
++tb_fb_kinds_sysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused int arg2, struct sysctl_req * req)
++{
++	static char text[2048];
++	size_t used = 0;
++	for (unsigned i = 0; i < sizeof(gTBKinds) / sizeof(gTBKinds[0]) && gTBKinds[i].count && used < sizeof(text); i++) {
++		TBDrawKind * k = &gTBKinds[i];
++		used += snprintf(text + used, sizeof(text) - used,
++		    "kind %u surface %ux%u src %d,%d %dx%d dst %d,%d %dx%d count %u fitted %u first %us last %us\n",
++		    i, k->sw, k->sh, k->src[0], k->src[1], k->src[2], k->src[3], k->dst[0], k->dst[1], k->dst[2], k->dst[3],
++		    k->count, k->fitted, k->first, k->last);
++	}
++	if (used < sizeof(text)) {
++		used += snprintf(text + used, sizeof(text) - used, "panel %ux%u view %u,%u %ux%u portrait-mode %u kinds-lost %u\n",
++		    gTBPanelW, gTBPanelH, gTBViewX, gTBViewY, gTBViewW, gTBViewH, gTBPortrait, gTBKindsLost);
++	}
++	if (used >= sizeof(text)) {
++		used = sizeof(text) - 1;
++	}
++	return SYSCTL_OUT(req, text, used + 1);
++}
++SYSCTL_DECL(_kern_hakios);
++SYSCTL_PROC(_kern_hakios, OID_AUTO, tb_fb_kinds, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
++    tb_fb_kinds_sysctl, "A", "TB375FC: the kinds of layer drawn (surface size, source, destination)");
++extern "C" void tb375fc_framebuffer_report(void);
++extern "C" void
++tb375fc_framebuffer_report(void)
++{
++	for (unsigned i = 0; i < sizeof(gTBKinds) / sizeof(gTBKinds[0]) && gTBKinds[i].count; i++) {
++		TBDrawKind * k = &gTBKinds[i];
++		IOLog("tb375fc-fb: kind %u surface %ux%u src %d,%d %dx%d dst %d,%d %dx%d count %u fitted %u first %us last %us\n",
++		    i, k->sw, k->sh, k->src[0], k->src[1], k->src[2], k->src[3], k->dst[0], k->dst[1], k->dst[2], k->dst[3],
++		    k->count, k->fitted, k->first, k->last);
++	}
++	IOLog("tb375fc-fb: panel %ux%u view %u,%u %ux%u portrait-mode %u kinds-lost %u\n", gTBPanelW, gTBPanelH,
++	    gTBViewX, gTBViewY, gTBViewW, gTBViewH, gTBPortrait, gTBKindsLost);
++}
+ static inline uint32_t refreshHz(void);
+ 
+ static void
+@@ -1086,6 +1157,23 @@
+ 		dw = (int32_t) fWidth;
+ 		dh = (int32_t) fHeight;
+ 	}
++	if (gTBPanelW != 0) {
++		bool fitted = false;
++		if (gTBPortrait != 0 && fWidth > fHeight && sw < sh && dx == 0 && dy == 0 &&
++		    dw == (int32_t) fWidth && dh == (int32_t) fHeight) {
++			int64_t nw, nh;
++			if (gTBPortrait == 2) {
++				nh = fHeight; nw = (int64_t) sw * fHeight / sh;
++			} else {
++				nw = fWidth; nh = (int64_t) sh * fWidth / sw;
++			}
++			dx = (int32_t) (((int64_t) fWidth - nw) / 2);
++			dy = (int32_t) (((int64_t) fHeight - nh) / 2);
++			dw = (int32_t) nw; dh = (int32_t) nh;
++			fitted = true;
++		}
++		tb_note_draw(s->info.width, s->info.height, src, dst, fitted);
++	}
+ 	if (sx < 0 || sy < 0 || (uint32_t) (sx + sw) > s->info.width || (uint32_t) (sy + sh) > s->info.height) {
+ 		return;
+ 	}

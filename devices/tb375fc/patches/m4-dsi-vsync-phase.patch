@@ -1,0 +1,28 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -1952,11 +1952,13 @@
+ 	uint64_t period, now = mach_absolute_time();
+ 
+ 	/* one refresh after the last, not after whenever we got round to this: the rate does not drift */
+-	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
++	const uint32_t hz = refreshHz();
++	nanoseconds_to_absolutetime(NSEC_PER_SEC / hz, &period);
+ 	fVSyncTime += period;
+ 	if (fVSyncTime <= now || fVSyncTime > now + 2 * period) {
+ 		fVSyncTime = now + period;
+ 	}
++	fVSyncTime = tbDsiVSyncDue(now, fVSyncTime, hz);
+ 	thread_call_enter_delayed(fVSyncCall, fVSyncTime);
+ }
+ 
+@@ -1991,6 +1993,10 @@
+ 		 * (the send does not wait: a full queue drops the message)
+ 		 */
+ 		IOReturn sent = sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 6, kIOUserNotifyOptionCanDrop);
++		if (gTBFrameTimeline == 5) {
++			IOLog("tb375fc-frame: vnotify %llu due %llu sent %llu result %#x\n", fVSyncCount,
++			    micros(now), micros(mach_absolute_time()), sent);
++		}
+ 		if (gTouchLat) {
+ 			/* "tl: y COUNT due US at US SENT": the refresh told to the window server, when it was due, when it went, and
+ 			 * whether it went (0) or was dropped on a full queue -- for the window server's idle gaps (tools/frames.py) */

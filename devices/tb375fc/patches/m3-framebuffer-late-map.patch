@@ -1,0 +1,44 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -35,6 +35,7 @@
+ }
+ 
+ #include <IOKit/IOBufferMemoryDescriptor.h>
++#include <pexpert/device_tree.h>
+ 
+ #include "MiniIOSurface.h"
+ 
+@@ -258,6 +259,7 @@
+  */
+ static TUNABLE(uint32_t, gBeam, "fb_beam", 1);
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+ static inline uint32_t refreshHz(void);
+ 
+ static void
+@@ -571,6 +573,25 @@
+ 	fPanelWidth = vinfo.v_width;
+ 	fPanelHeight = vinfo.v_height;
+ 	fRowBytes = vinfo.v_rowbytes;
++	/* TB375FC: own a late framebuffer mapping, as the proven tb375fc-fbcon does.
++	 * Reusing initialize_screen's early vinfo mapping hangs after the first full-frame
++	 * write on this target; the same physical extent mapped here works. Do not change
++	 * the mapping used by other platforms or the console's own bookkeeping. */
++	DTEntry armio;
++	const void * deviceType;
++	unsigned deviceTypeSize;
++	if (SecureDTLookupEntry(NULL, "/arm-io", &armio) == kSuccess &&
++	    SecureDTGetProperty(armio, "device_type", &deviceType, &deviceTypeSize) == kSuccess &&
++	    deviceTypeSize == 7 && memcmp(deviceType, "mt6897", 7) == 0) {
++		fBase = (uint8_t *)ml_io_map_unmappable(vinfo.v_physaddr,
++		    round_page((vm_size_t)fRowBytes * fPanelHeight), 0x6 /* VM_WIMG_WCOMB */);
++		if (fBase == NULL) {
++			IOLog("MiniIOMobileFramebuffer: TB375FC framebuffer map refused\n");
++			return false;
++		}
++		IOLog("MiniIOMobileFramebuffer: TB375FC late framebuffer map PA 0x%llx, %u bytes\n",
++		    (unsigned long long)vinfo.v_physaddr, fRowBytes * fPanelHeight);
++	}
+ 	fWidth = gFBWidth ? gFBWidth : fPanelWidth;
+ 	fHeight = gFBHeight ? gFBHeight : fPanelHeight;
+ 	if (gFBScale != 0 && gFBScale != kFBDefaultScale) {

@@ -1,0 +1,75 @@
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -3720,6 +3720,9 @@
+ 	vfs_context_t a_context;
+ };
+ #endif /* 0*/
++/* TB375FC file mirrors: no VM or Mali lock is taken by these callbacks. */
++extern void tb375fc_host_write_begin(vnode_t, uint64_t, uint64_t);
++extern void tb375fc_host_write_end(vnode_t);
+ errno_t
+ VNOP_SETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
+ {
+@@ -3731,7 +3734,10 @@
+ 	a.a_vap = vap;
+ 	a.a_context = ctx;
+ 
++	boolean_t tb_file_resize = VATTR_IS_ACTIVE(vap, va_data_size);
++	if (tb_file_resize) tb375fc_host_write_begin(vp, 0, UINT64_MAX);
+ 	_err = (*vp->v_op[vnop_setattr_desc.vdesc_offset])(&a);
++	if (tb_file_resize) tb375fc_host_write_end(vp);
+ 	DTRACE_FSINFO(setattr, vnode_t, vp);
+ 
+ #if CONFIG_APPLEDOUBLE
+@@ -3880,7 +3886,9 @@
+ 	a.a_ioflag = ioflag;
+ 	a.a_context = ctx;
+ 
++	tb375fc_host_write_begin(vp, uio_offset(uio), uio_resid(uio));
+ 	_err = (*vp->v_op[vnop_write_desc.vdesc_offset])(&a);
++	tb375fc_host_write_end(vp);
+ 	DTRACE_FSINFO_IO(write,
+ 	    vnode_t, vp, user_ssize_t, (resid - uio_resid(uio)));
+ 
+@@ -4019,7 +4027,11 @@
+ 	a.a_options = options;
+ 	a.a_context = ctx;
+ 
++	tb375fc_host_write_begin(fvp, 0, UINT64_MAX);
++	tb375fc_host_write_begin(tvp, 0, UINT64_MAX);
+ 	_err = (*fvp->v_op[vnop_exchange_desc.vdesc_offset])(&a);
++	tb375fc_host_write_end(tvp);
++	tb375fc_host_write_end(fvp);
+ 	DTRACE_FSINFO(exchange, vnode_t, fvp);
+ 
+ 	/* Don't post NOTE_WRITE because file descriptors follow the data ... */
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -1964,6 +1964,9 @@
+  *		object referenced by a mapped memory region in a process
+  *		address space.
+  */
++/* TB375FC: paired with UI_MAPPEDWRITE under the UBC map serialization. */
++extern void tb375fc_host_writable_map(vnode_t);
++extern void tb375fc_host_writable_unmap(vnode_t);
+ __private_extern__ int
+ ubc_map(vnode_t vp, int flags)
+ {
+@@ -2008,6 +2011,8 @@
+ 			}
+ 			SET(uip->ui_flags, (UI_WASMAPPED | UI_ISMAPPED));
+ 			if (flags & PROT_WRITE) {
++				if (!ISSET(uip->ui_flags, UI_MAPPEDWRITE))
++					tb375fc_host_writable_map(vp);
+ 				SET(uip->ui_flags, UI_MAPPEDWRITE);
+ 			}
+ 		}
+@@ -2281,6 +2286,8 @@
+ 		vnode_lock_spin(vp);
+ 
+ 		if (need_rele) {
++			if (ISSET(uip->ui_flags, UI_MAPPEDWRITE))
++				tb375fc_host_writable_unmap(vp);
+ 			CLR(uip->ui_flags, UI_ISMAPPED | UI_MAPPEDWRITE);
+ 		}
+ 

@@ -1,0 +1,3 @@
+Headers copied unchanged from ios-sweet (work/references/ios-sweet, see lock.json)
+xnu/patches/0058-sweet-hid-event-services.patch, iokit/Kernel/arm/hid/*.h.
+Apple Public Source License 2.0 (IOHIDFamily-1915.140.3), as in the XNU tree.

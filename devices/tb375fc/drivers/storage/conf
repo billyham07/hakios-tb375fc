@@ -1,0 +1,4 @@
+driver TB375FC_UFS_RO
+    file bsd/dev/hakios.tb375fc_ufs_ro.c
+    default n
+    help TB375FC bounded read-only misc head BSD block device; stage0 handoff required

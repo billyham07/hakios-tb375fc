@@ -1,0 +1,32 @@
+# Edge gestures with tagged before/after screenshots (kern.tbshot_now via app-launch shot TAG).
+# Build with --args "tbshot=900" (periodic shots effectively off; the 12-slot ring keeps these 11) and return >= 300.
+# Tags: 1 early boot (logo), 2 ~105 s, 3 home, 4 Settings, 5/6 after mid swipe, 7 Settings, 8/9 after long drag, 10 home key, 11 end.
+/redwood/bin/hello_dyn iPadOS edge home vs switcher, tagged shots
+/redwood/bin/app-launch shot 1
+/redwood/bin/rwtouch wait 60
+/redwood/bin/app-launch shot 2
+/redwood/bin/app-launch fbreport now
+/redwood/bin/rwtouch wait 60 button home wait 8
+/redwood/bin/app-launch shot 3
+/redwood/bin/app-launch app com.apple.Preferences
+/redwood/bin/rwtouch wait 10
+/redwood/bin/app-launch shot 4
+/redwood/bin/rwtouch swipe 0.5 0.995 0.5 0.45 280 wait 2
+/redwood/bin/app-launch shot 5
+/redwood/bin/rwtouch wait 8
+/redwood/bin/app-launch shot 6
+/redwood/bin/rwtouch button home wait 8
+/redwood/bin/app-launch app com.apple.Preferences
+/redwood/bin/rwtouch wait 10
+/redwood/bin/app-launch shot 7
+/redwood/bin/rwtouch drag 0.5 0.995 0.5 0.15 700 1200 wait 2
+/redwood/bin/app-launch shot 8
+/redwood/bin/rwtouch wait 8
+/redwood/bin/app-launch shot 9
+/redwood/bin/app-launch status Preferences
+/redwood/bin/rwtouch button home wait 8
+/redwood/bin/app-launch shot 10
+/redwood/bin/app-launch status SpringBoard
+/redwood/bin/rwtouch wait 10
+/redwood/bin/app-launch shot 11
+/redwood/bin/app-launch fbreport now

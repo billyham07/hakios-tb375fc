@@ -1,0 +1,30 @@
+# Edge gestures, deterministic forms, tagged before/after screenshots (app-launch shot TAG). tbshot=900, return >= 300.
+# A: slow drag to mid-screen and hold -> App Switcher (iPadOS: pause mid-way). B: quick flick -> Home. C: home key from switcher.
+/redwood/bin/hello_dyn iPadOS edge gestures: drag-hold switcher, flick home
+/redwood/bin/rwtouch wait 120 button home wait 8
+/redwood/bin/app-launch shot 1
+/redwood/bin/app-launch app com.apple.Preferences
+/redwood/bin/rwtouch wait 10
+/redwood/bin/app-launch shot 2
+/redwood/bin/rwtouch drag 0.5 0.995 0.5 0.6 600 1500 wait 2
+/redwood/bin/app-launch shot 3
+/redwood/bin/rwtouch wait 6
+/redwood/bin/app-launch shot 4
+/redwood/bin/rwtouch button home wait 6
+/redwood/bin/app-launch shot 5
+/redwood/bin/app-launch app com.apple.Preferences
+/redwood/bin/rwtouch wait 10
+/redwood/bin/app-launch shot 6
+/redwood/bin/rwtouch swipe 0.5 0.995 0.5 0.3 120 wait 2
+/redwood/bin/app-launch shot 7
+/redwood/bin/rwtouch wait 6
+/redwood/bin/app-launch shot 8
+/redwood/bin/app-launch app com.apple.Preferences
+/redwood/bin/rwtouch wait 10
+/redwood/bin/app-launch shot 9
+/redwood/bin/rwtouch swipe 0.5 0.995 0.5 0.45 280 wait 2
+/redwood/bin/app-launch shot 10
+/redwood/bin/rwtouch wait 6 button home wait 6
+/redwood/bin/app-launch shot 11
+/redwood/bin/app-launch status SpringBoard
+/redwood/bin/app-launch fbreport now

@@ -1,0 +1,9 @@
+# Audio hardware + real Apple media daemon; test is packaged via EXTRA.
+/var/jb/bin/sh /var/jb/prep.sh
+/var/jb/usr/sbin/sshd -D -e -h /var/root/.ssh/ssh_host_ed25519_key -o UsePAM=no -o PasswordAuthentication=no -o PermitRootLogin=prohibit-password -o AuthorizedKeysFile=/var/root/.ssh/authorized_keys &
+/redwood/bin/rwtouch wait 65
+/redwood/bin/tb375fc-audio-test raw
+/redwood/bin/tb375fc-audio-test queue &
+/redwood/bin/rwtouch wait 20
+/redwood/bin/app-launch status mediaserverd
+/redwood/bin/app-launch shot 53

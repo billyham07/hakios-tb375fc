@@ -1,0 +1,14 @@
+# Wi-Fi stage 2 (tbwifi=8, scan only): Settings > Wi-Fi lists what the MT6897 radio hears. Scans run on wifid's
+# request only between tbwifi_at (100 s) and tbwifi_until (290 s); tags 1 home, 2 Wi-Fi pane, 3/4 the list later.
+/redwood/bin/hello_dyn iPadOS Wi-Fi scan list
+/redwood/bin/rwtouch wait 95
+/redwood/bin/app-launch shot 1
+/redwood/bin/app-launch url prefs:root=WIFI
+/redwood/bin/rwtouch wait 25
+/redwood/bin/app-launch shot 2
+/redwood/bin/rwtouch wait 30
+/redwood/bin/app-launch shot 3
+/redwood/bin/rwtouch wait 30
+/redwood/bin/app-launch shot 4
+/redwood/bin/app-launch status wifid
+/redwood/bin/app-launch status SpringBoard

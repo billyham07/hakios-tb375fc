@@ -1,0 +1,62 @@
+--- a/osfmk/arm64/gic_v3_irq.c
++++ b/osfmk/arm64/gic_v3_irq.c
+@@ -318,19 +318,40 @@
+-void
+-gic_v3_spi_detach(uint32_t intid)
+-{
+-	if (gic_spi_refused) {
+-		panic("gic: SPI detach outside rtclock return contract");
+-	}
+-	gic_v3_spi_mask(intid);
+-	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
+-		gic_write32(gicd_base + GICD_ICPENDR(intid / 32), 1u << (intid % 32));
+-	}
+-	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
+-		if (gic_spi[i].intid == intid) {
+-			os_atomic_store(&gic_spi[i].intid, 0, release);
+-			while (os_atomic_load(&gic_spi[i].busy, acquire) != 0) {
+-				/* a handler of it on another processor is finishing */
+-			}
+-		}
+-	}
+-}
++void
++gic_v3_spi_detach(uint32_t intid)
++{
++	if (gic_spi_refused) {
++		panic("gic: SPI detach outside rtclock return contract");
++	}
++	gic_v3_spi_mask(intid);
++	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
++		gic_write32(gicd_base + GICD_ICPENDR(intid / 32), 1u << (intid % 32));
++	}
++	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
++		struct gic_spi *s = &gic_spi[i];
++		/* Keep the slot reserved until its entry state is restored. A plain
++		 * free here loses the snapshot before quiesce and allows early reuse. */
++		if (os_atomic_cmpxchg(&s->intid, intid, ~0u, acq_rel)) {
++			while (os_atomic_load(&s->busy, acquire) != 0) {
++				/* a handler of it on another processor is finishing */
++			}
++			if (gic_resident && gicd_base != 0) {
++				uint32_t mask = 3u << (intid % 16 * 2);
++				*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(intid)) = s->orig_priority;
++				gic_write32(gicd_base + GICD_ICFGR(intid / 16),
++				    (gic_read32(gicd_base + GICD_ICFGR(intid / 16)) & ~mask) | s->orig_config);
++				*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = s->orig_router;
++				gic_distributor_settle();
++				uint32_t mismatch =
++				    (*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(intid)) != s->orig_priority ? 1 : 0) |
++				    ((gic_read32(gicd_base + GICD_ICFGR(intid / 16)) & mask) != s->orig_config ? 2 : 0) |
++				    (*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) != s->orig_router ? 4 : 0);
++				gic_resident_restored++;
++				if (s->orig_enabled) gic_resident_was_enabled++;
++				char line[128];
++				snprintf(line, sizeof(line), "gic: detach SPI %u restored mismatch=%u\n", intid, mismatch);
++				loader_log_line(line);
++			}
++			os_atomic_store(&s->intid, 0, release);
++			break;
++		}
++	}
++}

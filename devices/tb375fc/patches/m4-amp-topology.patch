@@ -1,0 +1,15 @@
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -92,7 +92,11 @@
+ 
+ #define MAX_L2_CLINE                   6
+ #define MAX_CPUS                       8 /* the Raspberry Pi has four; the boards this runs on now have up to eight */
+-#define MAX_CPU_CLUSTERS               1
++/* tb375fc (MT6897): 4 Cortex-A510 (E) + 3 Cortex-A715 + 1 Cortex-A715 at a higher clock (P). The ADT
++ * from stage0 gives every cpu a cluster-type; without HAS_CLUSTER, XNU makes E cluster 0 and P cluster 1,
++ * and __ARM_AMP__ selects the AMP scheduler (sched_amp: E/P processor sets, spill and steal). */
++#define MAX_CPU_CLUSTERS               2
++#define __ARM_AMP__                    1
+ 
+ #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
+ #endif  /* ARM64_BOARD_CONFIG_BCM2837 */

@@ -1,0 +1,22 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -43,4 +43,5 @@
+ extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
++extern "C" void tb375fc_display_power(unsigned state) __attribute__((weak));
+ 
+ /* IOConnectCallMethod selectors of the framebuffer user client (Darwin userland 16.5) */
+ enum {
+@@ -1922,8 +1923,12 @@
+ 	case kFBMethodSwapSignal:
+ 	case kFBMethodSwapCancel:
+ 	case kFBMethodSwapCancelAll:
+-	case kFBMethodRequestPowerChange:
+ 	case kFBMethodChangeFrameInfo:
+ 		return kIOReturnSuccess;
++	case kFBMethodRequestPowerChange:
++		if (args->scalarInputCount != 1 || in[0] > 1)
++			return kIOReturnBadArgument;
++		if (tb375fc_display_power) tb375fc_display_power((unsigned)in[0]);
++		return kIOReturnSuccess;
+ 
+ 	case kFBMethodNotifications:                    /* in: callback (0 = off), its argument, type, 0 */

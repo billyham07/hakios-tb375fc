@@ -1,0 +1,52 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1811,6 +1811,7 @@
+ @public
+  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
+  uint64_t createdUs;
++ std::atomic<uint64_t> tbDisplayTicket;
+  uint32_t createCpu,createTid,commitCpu,commitTid;
+  uint64_t submitBeginUs,submitEndUs;   // the encoding thread's half of the commit (-submit): when it began and when the runtime had the commit
+  int8_t submitCpuBegin,submitCpuEnd;   // and the core that thread was on at each (-1: not reached)
+@@ -2959,6 +2960,7 @@
+ // samples the surface can run while the producer's passes are half done (the Settings > Wallpaper preview that kept the picture's finished blocks and the
+ // placeholder's gray for the rest, and the black blocks of an app's first frames).
+ // =2: the render server's command buffers too (a snapshot it renders for another process is handed over once "scheduled" is delivered).
++#include "TB375FCCommandFence.h"
+ static int schedWaitMode() {
+  static const int mode=[]{const char *v=getenv("NATIVE_METAL_SCHED_WAIT");return v && (v[0]=='1' || v[0]=='2')?v[0]-'0':0;}();
+  return mode;
+@@ -2978,7 +2980,7 @@
+ - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
+ - (instancetype)init {
+  if((self=[super init])){_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
+- if(self){createdUs=nowUs();submitCpuBegin=submitCpuEnd=-1;createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();sampleWindowOpen();}
++ if(self){tbDisplayTicket.store(0);createdUs=nowUs();submitCpuBegin=submitCpuEnd=-1;createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();sampleWindowOpen();}
+  return self;
+ }
+ - (void)dealloc {nmb_command_buffer_release(_handle);}
+@@ -3180,6 +3182,7 @@
+ // After completion (or a refusal): invalidate the CPU's view of imported surfaces, then completed handlers, once.
+ - (void)finish {
+  flushSurfaces(_surfaces,"done");
++ tbCommandEnd(tbDisplayTicket.exchange(0));
+  if(self.schedulingDeferred) {
+   NSArray *scheduledHandlers;
+   @synchronized(self){self.schedulingDeferred=NO;_schedulingDelivered=YES;scheduledHandlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];}
+@@ -3232,6 +3235,8 @@
+  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
+  self.committed=YES;
+  self.committedUs=nowUs();
++ // Publish before asynchronous replay: SwapEnd must see offscreen work too.
++ tbDisplayTicket=tbCommandBegin();
+  commitCpu=threadCpuUs();commitTid=threadIdLow();sampleWindowClose();
+  {
+   std::lock_guard<std::mutex> lock(gCommitLock);
+@@ -3301,6 +3306,7 @@
+ }
+ - (void)waitUntilScheduled {
+  if(!self.committed)return;
++ if(tbDisplayTicket.load() && earlyEligible && tbCommandEarlyWait() && !schedWaitOn())return;
+  encodeDrain();
+  const uint64_t began=nowUs();
+  if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){

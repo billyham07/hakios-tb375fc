@@ -1,0 +1,15 @@
+--- a/src/audio_plugin.c
++++ b/src/audio_plugin.c
+@@ -219,8 +219,12 @@
++#ifndef TB375FC_IPAD_AUDIO /* TB375FC_IPAD_AUDIO_OUTPUT_ONLY: no iPhone-only input companions */
+ 	{ .object = OBJECT_HAWKING, .uid = CFSTR("Hawking"), .input = OBJECT_HAWKING_INPUT, .input_channels = 1 },
++#endif
+ #ifndef TB375FC_IPAD_AUDIO
+ 	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 1 },
+ #endif
++#ifndef TB375FC_IPAD_AUDIO
+ 	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = 1 },
++#endif
+ };
+ #define DEVICES                 (sizeof(devices) / sizeof(devices[0]))
+ 

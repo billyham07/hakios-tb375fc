@@ -1,0 +1,57 @@
+--- a/iokit/Kernel/MiniIOSurface.cpp
++++ b/iokit/Kernel/MiniIOSurface.cpp
+@@ -251,9 +251,12 @@
+ struct surface_host_range {
+ 	task_t task;
+ 	IOMemoryMap *map;
++	uint32_t sid, format, row;
+ 	surface_host_range *next;
+ };
+ static surface_host_range *gSurfaceHostRanges;
++static TUNABLE(uint32_t, gRG8HostTrace, "tbrg8_backing", 0);
++static unsigned gRG8HostSamples;
+ 
+ extern "C" IOMemoryDescriptor *
+ MiniIOSurfaceRetainHostMemory(task_t task, uint64_t address, uint64_t bytes)
+@@ -261,16 +264,31 @@
+ 	if (!task || !bytes || address + bytes < address || !gSurfaceLock)
+ 		return NULL;
+ 	IOMemoryDescriptor *result = NULL;
++	uint32_t sid = 0, format = 0, row = 0;
++	uint64_t delta = 0;
++	bool trace = gRG8HostTrace && bytes == 278528;
+ 	IOLockLock(gSurfaceLock);
++	if (trace && gRG8HostSamples++ >= 24) trace = false;
+ 	for (surface_host_range *r = gSurfaceHostRanges; r; r = r->next) {
+ 		uint64_t base = r->map->getVirtualAddress(), length = r->map->getLength();
+ 		if (r->task != task || address < base || bytes > length || address - base > length - bytes)
+ 			continue;
+ 		result = r->map->getMemoryDescriptor();
+ 		result->retain(); /* independent of the new VA descriptor Mali prepares */
++		if (trace) {
++			sid = r->sid;
++			format = r->format;
++			row = r->row;
++			delta = address - base;
++		}
+ 		break;
+ 	}
+ 	IOLockUnlock(gSurfaceLock);
++	if (trace) {
++		uint32_t tag = (uint32_t)((address >> 14) ^ (address >> 36));
++		IOLog("tb375fc-rg8: host tag=%08x sid=%u fmt=%#x pitch=%u mapoff=%llu\n",
++		    tag, sid, format, row, delta);
++	}
+ 	return result;
+ }
+ 
+@@ -1224,6 +1242,9 @@
+ 	if (!range) { map->release(); return NULL; }
+ 	range->task = fTask;
+ 	range->map = map;
++	range->sid = surface->sid;
++	range->format = surface->info.pixelFormat;
++	range->row = surface->info.bytesPerRow;
+ 	range->next = gSurfaceHostRanges;
+ 	gSurfaceHostRanges = range;
+ 	ref = &fRefs[fRefCount++];

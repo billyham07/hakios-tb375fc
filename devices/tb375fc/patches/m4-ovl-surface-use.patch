@@ -1,0 +1,49 @@
+--- a/iokit/Kernel/MiniIOSurface.cpp
++++ b/iokit/Kernel/MiniIOSurface.cpp
+@@ -798,6 +798,27 @@
+ 	IOLockUnlock(gSurfaceLock);
+ }
+ 
++/* A scanout pin also publishes IOSurfaceIsInUse to CoreAnimation. Merely
++ * keeping the object alive does not stop its producer recycling its pixels. */
++extern "C" void
++MiniIOSurfaceScanoutHold(MiniIOSurface *s)
++{
++	IOLockLock(gSurfaceLock);
++	surfaceHold(s);
++	++s->useCount[0];
++	s->shared()->useCount = (uint64_t)s->useCount[1] << 32 | s->useCount[0];
++	IOLockUnlock(gSurfaceLock);
++}
++extern "C" void
++MiniIOSurfaceScanoutDrop(MiniIOSurface *s)
++{
++	IOLockLock(gSurfaceLock);
++	--s->useCount[0];
++	s->shared()->useCount = (uint64_t)s->useCount[1] << 32 | s->useCount[0];
++	surfaceUnhold(s);
++	IOLockUnlock(gSurfaceLock);
++}
++
+ MiniIOSurface *
+ MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat)
+ {
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -1651,6 +1651,8 @@
+ 		}
+ 	}
+ 	shown = began;
++	/* Publish scanout use-count before waking a producer that may recycle it. */
++	bool direct = tbScanoutTry(swap, surfaces);
+ 	/* its turn has come: the swap after it may be handed over */
+ 	IOLockLock(fSwapLock);
+ 	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+@@ -1675,7 +1677,6 @@
+ 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
+ 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
+ 	}
+-	bool direct = tbScanoutTry(swap, surfaces);
+ 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+ 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+ 		int32_t src[4], dst[4];

@@ -1,0 +1,100 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -351,6 +351,42 @@
+ 	IOLog("tb375fc-fb: panel %ux%u view %u,%u %ux%u portrait-mode %u kinds-lost %u\n", gTBPanelW, gTBPanelH,
+ 	    gTBViewX, gTBViewY, gTBViewW, gTBViewH, gTBPortrait, gTBKindsLost);
+ }
++/* Ken-u/UniXNU-evb10 NativeLegacyDisplay: capture the render server's
++ * outstanding Mali group/queue seqnos when SwapEnd arrives. The software
++ * GPU's MiniIOSurfaceDrawn hook alone does not track Mali submissions. */
++extern "C" int mali_fence_take(uint64_t *, unsigned) __attribute__((weak));
++extern "C" int mali_fence_done(const uint64_t *, unsigned) __attribute__((weak));
++extern "C" void mali_fence_describe(const uint64_t *, unsigned) __attribute__((weak));
++static TUNABLE(uint32_t, gTBMaliFence, "tbfb_fence", 1);
++struct TBMaliFence {
++	int count;
++	uint64_t entries[3 * 24];
++};
++static uint64_t gTBMaliFenceWaits, gTBMaliFenceWaitUS, gTBMaliFenceTimeouts;
++static bool
++tbMaliFenceWait(TBMaliFence *fence)
++{
++	if (!gTBMaliFence || !mali_fence_take || !mali_fence_done) return true;
++	uint64_t began = mach_absolute_time(), ns = 0;
++	for (;;) {
++		if (fence->count == -1) fence->count = mali_fence_take(fence->entries, 24);
++		if (fence->count == 0 || (fence->count != -1 &&
++		    mali_fence_done(fence->entries, fence->count < 0 ? ~0u : (unsigned)fence->count) == 1)) break;
++		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
++		if (ns >= 250 * NSEC_PER_MSEC) {
++			if (++gTBMaliFenceTimeouts <= 12) {
++				IOLog("MiniIOMobileFramebuffer: Mali fence timed out; dropping unfinished frame\n");
++				if (mali_fence_describe && fence->count != -1)
++					mali_fence_describe(fence->entries, fence->count < 0 ? ~0u : (unsigned)fence->count);
++			}
++			return false;
++		}
++		IOSleep(1);
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
++	if (ns >= 500 * NSEC_PER_USEC) { ++gTBMaliFenceWaits; gTBMaliFenceWaitUS += ns / NSEC_PER_USEC; }
++	return true;
++}
+ static inline uint32_t refreshHz(void);
+ 
+ static void
+@@ -435,6 +471,7 @@
+ 	IOLock *        fSwapLock;              /* around the next five */
+ 	uint8_t         fSwap[SWAP_QUEUE][SWAP_SIZE];   /* the swaps on their way to the panel (fb_queue), from fSwapFirst on */
+ 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
++	TBMaliFence fSwapMaliFence[SWAP_QUEUE];
+ 	unsigned        fSwapFirst, fSwapsWaiting;
+ 	/*
+ 	 * ... and not whenever the GPU happens to be done, but on a beat of the refresh rate
+@@ -1343,6 +1380,8 @@
+ IOMobileFramebuffer::present(const uint8_t * swap)
+ {
+ 	AbsoluteTime deadline;
++	TBMaliFence fence = {};
++	if (gTBMaliFence && mali_fence_take) fence.count = mali_fence_take(fence.entries, 24);
+ 
+ 	uint64_t now = mach_absolute_time(), period, pause;
+ 
+@@ -1368,6 +1407,7 @@
+ 	unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
+ 
+ 	memcpy(fSwap[slot], swap, SWAP_SIZE);
++	fSwapMaliFence[slot] = fence;
+ 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+ 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+ 
+@@ -1431,9 +1471,18 @@
+ 		IOLockLock(fSwapLock);
+ 		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
+ 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
++		TBMaliFence fence = fSwapMaliFence[fSwapFirst];
+ 		IOLockUnlock(fSwapLock);
+-		show(swap, surfaces);
+-		unsettled = gFilter == 2;
++		bool complete = tbMaliFenceWait(&fence);
++		if (complete) show(swap, surfaces);
++		else {
++			IOLockLock(fSwapLock);
++			fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
++			fSwapsWaiting--; fStatLost++;
++			IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
++			IOLockUnlock(fSwapLock);
++		}
++		unsettled = complete && gFilter == 2;
+ 		/*
+ 		 * The surfaces are let go of as soon as their pixels are in the panel's memory, not when the next frame comes:
+ 		 * held, they were in use to CoreAnimation, which had no surface to draw the next frame into while that one
+@@ -1633,6 +1682,8 @@
+ 		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
+ 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
+ 		    fStatHeld, fStatLost, fStatSwapsLate, fStatSettled, fStatScansMissed, fStatScans);
++		IOLog("MiniIOMobileFramebuffer: Mali fence waits %llu total %llu us timeouts %llu\n",
++		    gTBMaliFenceWaits, gTBMaliFenceWaitUS, gTBMaliFenceTimeouts);
+ 		fStatScans = fStatScansMissed = 0;
+ 		fStatSwapsLate = 0;
+ 		for (different = 0; different < 8 && fStatSurfaces[different] != 0; different++) {

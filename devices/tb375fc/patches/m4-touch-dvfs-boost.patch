@@ -1,0 +1,21 @@
+--- a/bsd/dev/hakios.input.c
++++ b/bsd/dev/hakios.input.c
+@@ -107,6 +107,8 @@
+ 	}
+ }
+ 
++__attribute__((weak)) extern void tb375fc_dvfs_input_boost(void);
++
+ static void
+ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
+ {
+@@ -133,6 +135,9 @@
+ 	}
+ 	lck_mtx_unlock(&touch_lock);
+ 	wakeup(&touch_queue);
++	if ((type == HAKIOS_TOUCH_DOWN || type == HAKIOS_TOUCH_MOVE || type == HAKIOS_TOUCH_UP) && tb375fc_dvfs_input_boost) {
++		tb375fc_dvfs_input_boost();
++	}
+ }
+ 
+ void

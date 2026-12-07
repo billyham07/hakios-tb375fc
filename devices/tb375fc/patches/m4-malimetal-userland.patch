@@ -1,0 +1,11 @@
+--- a/userland/build.sh
++++ b/userland/build.sh
+@@ -380,2 +380,4 @@
+-	if [ -f obj/HakiosMetal ]; then
++	if [ -n "${TB375FC_METAL_DATA:-}" ]; then
++		ln -s /private/var/tb375fc-metal/HakiosMetal.bundle root/lib/HakiosMetal.bundle
++	elif [ -f obj/HakiosMetal ]; then
+ 		mkdir -p root/lib/HakiosMetal.bundle
+@@ -730,1 +732,1 @@
+-	[ -d root/lib/HakiosMetal.bundle ] && ln -sfn /redwood/lib/HakiosMetal.bundle sysroot/System/Library/Extensions/HakiosMetal.bundle
++	{ [ -d root/lib/HakiosMetal.bundle ] || [ -L root/lib/HakiosMetal.bundle ]; } && ln -sfn /redwood/lib/HakiosMetal.bundle sysroot/System/Library/Extensions/HakiosMetal.bundle

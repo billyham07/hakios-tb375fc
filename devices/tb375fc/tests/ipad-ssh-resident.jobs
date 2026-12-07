@@ -1,0 +1,10 @@
+# Online terminal (resident): the Procursus rootless prefix (/var/jb, tools/mk-jb.sh of the variant) and its
+# OpenSSH, reached from wo4 over Wi-Fi (wo4 eth1 is 192.168.20.1, the AS9808 gateway).
+# --resident --network prepends the clock service; system wifid owns credentials. Reference: HakiOS userland/rc.jobs.ssh, rc.jobs.jb.
+# Keys: build.sh copies variant ssh/{authorized_keys,ssh_host_ed25519_key} to /var/root/.ssh (client key stays
+# in wo4 work/secrets/tb375fc-ssh). Host side: bin/tb375fc-ssh.
+/redwood/bin/hello_dyn iPadOS resident ssh
+/var/jb/bin/sh /var/jb/prep.sh
+/var/jb/usr/sbin/sshd -D -e -h /var/root/.ssh/ssh_host_ed25519_key -o UsePAM=no -o PasswordAuthentication=no -o PermitRootLogin=prohibit-password -o AuthorizedKeysFile=/var/root/.ssh/authorized_keys &
+/redwood/bin/net_test waitaddr en0 300
+/redwood/bin/net_test show

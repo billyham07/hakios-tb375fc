@@ -1,0 +1,37 @@
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -686,7 +686,8 @@
+ 	// A memory-device root needs no filesystem kext, so do not sit out the timeout for one
+ 	char rdEarly[kMaxBootVar];
+ 	uint64_t bsdWait = 30ULL * kSecondScale;
+-	if (PE_parse_boot_argn("rd", rdEarly, sizeof(rdEarly)) && rdEarly[0] == 'm' && rdEarly[1] == 'd') {
++	if (PE_parse_boot_argn("rd", rdEarly, sizeof(rdEarly)) &&
++	    ((rdEarly[0] == 'm' && rdEarly[1] == 'd') || strcmp(rdEarly, "tbufs0") == 0 /* TB375FC M3 UFS root */)) {
+ 		bsdWait = kSecondScale / 10;
+ 	}
+ 
+@@ -785,6 +786,24 @@
+ 	}
+ 
+ //
++//	TB375FC M3: root on the read-only UFS window stage0 handed over (an APFS image inside
++//	boot_a), a BSD-only block device like md, so no IOMedia matching (rd=tbufs0).
++//
++#if defined(HAKIOS_TB375FC_UFS_RO) && HAKIOS_TB375FC_UFS_RO
++	if (strcmp(rdBootVar, "tbufs0") == 0) {
++		extern int tb375fc_ufs_ro_rootdev(dev_t *dev);
++		if (tb375fc_ufs_ro_rootdev(root) == 0) {
++			OSSafeReleaseNULL(matching);
++			strlcpy(rootName, "tbufs0", rootNameSize);
++			IOLog("BSD root: tbufs0, major %d, minor %d\n", major(*root), minor(*root));
++			*oflags = 0;
++			goto iofrootx;
++		}
++		panic("IOFindBSDRoot: rd=tbufs0 but the TB375FC UFS window is not available");
++	}
++#endif
++
++//
+ //	Now check if we are trying to root on a memory device
+ //
+ 

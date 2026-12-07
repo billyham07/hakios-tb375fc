@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>TB375FC 连续书写测试</title>
+<style>
+* { box-sizing:border-box }
+html,body { margin:0; width:100%; height:100%; overflow:hidden; font:16px -apple-system,sans-serif; overscroll-behavior:none }
+body { background:#f8fafc }
+canvas { display:block; width:100%; height:100%; touch-action:none; background-image:linear-gradient(#dbe4ef66 1px,transparent 1px),linear-gradient(90deg,#dbe4ef66 1px,transparent 1px); background-size:32px 32px }
+header { position:absolute; top:0; left:0; right:0; padding:10px 16px; background:#11283ff2; color:#fff; display:flex; align-items:center; gap:14px; flex-wrap:wrap; user-select:none; -webkit-user-select:none }
+strong { font-size:19px } #status { flex:1; font-variant-numeric:tabular-nums }
+button { padding:9px 15px; border:1px solid #94a3b8; border-radius:8px; background:#fff; color:#11283f; font:inherit; touch-action:manipulation }
+small { opacity:.8 }
+</style>
+<canvas id="board"></canvas>
+<header><strong>连续书写 / 多指画布</strong><span id="status">就绪</span><button id="dots">采样点：开</button><button id="clear">清空</button><small>下方写字、画圈；原始采样直线连接，不平滑</small></header>
+<script>
+const canvas=document.getElementById('board'),ctx=canvas.getContext('2d');
+const active=new Map(),colors=['#172554','#15803d','#dc2626','#7c3aed','#c2410c','#0369a1','#be185d','#047857','#a16207','#475569'];
+let max=0,moves=0,starts=0,ends=0,cancels=0,orphans=0,maxGapMs=0,baseline=0,scale=1;
+let serial=0,sequence=0,showDots=true,scheduled=false;
+function resize() {
+  const saved=document.createElement('canvas'); saved.width=canvas.width; saved.height=canvas.height;
+  saved.getContext('2d').drawImage(canvas,0,0);
+  const dpr=window.devicePixelRatio||1;
+  canvas.width=Math.round(innerWidth*dpr); canvas.height=Math.round(innerHeight*dpr);
+  ctx.drawImage(saved,0,0,saved.width,saved.height,0,0,canvas.width,canvas.height);
+  ctx.setTransform(dpr,0,0,dpr,0,0); ctx.lineCap='round'; ctx.lineJoin='round';
+}
+function status() {
+  if(scheduled) return; scheduled=true;
+  requestAnimationFrame(()=>{
+    scheduled=false;
+    document.getElementById('status').textContent=`当前 ${active.size} 指 · 最大 ${max} 指 · 移动 ${moves} · 取消 ${cancels} · 最大事件间隔 ${Math.round(maxGapMs)} ms`;
+  });
+}
+function report(type) {
+  const state={page:'canvas',seq:++sequence,type,count:active.size,max,moves,starts,ends,scale,
+    cancels,orphans,maxGapMs:Math.round(maxGapMs),ids:[...active.keys()]};
+  fetch('/report',{method:'POST',body:JSON.stringify(state)}).catch(()=>{});
+}
+function point(t,time,fresh) {
+  let p=active.get(t.identifier);
+  if(!p) {
+    if(!fresh) orphans++;
+    p={x:t.clientX,y:t.clientY,time,color:colors[serial++%colors.length]}; active.set(t.identifier,p);
+    ctx.fillStyle=p.color; ctx.beginPath(); ctx.arc(p.x,p.y,2.2,0,Math.PI*2); ctx.fill();
+  } else {
+    const distance=Math.hypot(t.clientX-p.x,t.clientY-p.y);
+    if(distance>0) {
+      maxGapMs=Math.max(maxGapMs,time-p.time);
+      ctx.strokeStyle=p.color; ctx.lineWidth=2.5; ctx.beginPath(); ctx.moveTo(p.x,p.y); ctx.lineTo(t.clientX,t.clientY); ctx.stroke();
+      if(showDots) { ctx.fillStyle=p.color; ctx.beginPath(); ctx.arc(t.clientX,t.clientY,1.8,0,Math.PI*2); ctx.fill(); }
+    }
+    p.x=t.clientX; p.y=t.clientY; p.time=time;
+  }
+}
+for(const type of ['touchstart','touchmove','touchend','touchcancel']) {
+  canvas.addEventListener(type,e=>{
+    e.preventDefault();
+    const time=e.timeStamp||performance.now();
+    if(type==='touchstart') { starts++; for(const t of e.changedTouches) point(t,time,true); if(active.size===2) baseline=0; }
+    if(type==='touchmove') { moves++; for(const t of e.changedTouches) point(t,time,false); }
+    if(type==='touchend'||type==='touchcancel') {
+      ends++; if(type==='touchcancel') cancels++;
+      for(const t of e.changedTouches) { if(type==='touchend'&&active.has(t.identifier)) point(t,time,false); active.delete(t.identifier); }
+    }
+    max=Math.max(max,active.size);
+    if(active.size===2) { const [a,b]=[...active.values()],d=Math.hypot(a.x-b.x,a.y-b.y); if(!baseline) baseline=d; scale=baseline?d/baseline:1; }
+    status(); if(type!=='touchmove'||moves%20===0) report(type);
+  },{passive:false});
+}
+document.getElementById('clear').addEventListener('click',()=>{
+  if(active.size) return;
+  ctx.clearRect(0,0,innerWidth,innerHeight); max=0;moves=0;starts=0;ends=0;cancels=0;orphans=0;maxGapMs=0;baseline=0;scale=1;
+  status();report('clear');
+});
+document.getElementById('dots').addEventListener('click',()=>{showDots=!showDots;document.getElementById('dots').textContent=`采样点：${showDots?'开':'关'}`;});
+window.addEventListener('resize',resize); resize(); status(); report('ready');
+</script>
+</html>

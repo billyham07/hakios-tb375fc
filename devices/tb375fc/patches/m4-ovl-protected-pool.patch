@@ -1,0 +1,106 @@
+--- a/iokit/Kernel/MiniIOSurface.cpp
++++ b/iokit/Kernel/MiniIOSurface.cpp
+@@ -145,6 +145,14 @@
+ 	bool                            busy;           /* being cleared right now */
+ 	uint64_t                        since;          /* when it was kept */
+ } gSurfaceKept[SURFACE_KEPT];
++/* Dedicated scanout pool: each descriptor has a permanent pool reference.
++ * Ordinary differently-sized surfaces can never evict these reservations.
++ * A descriptor is reusable only when all IOSurface/Mali/map references are gone. */
++static struct {
++	IOBufferMemoryDescriptor *memory;
++	bool clear, busy;
++} gScanoutPool[SURFACE_KEPT];
++static uint32_t gScanoutPoolHits, gScanoutPoolMisses;
+ static uint32_t         gSurfacesNotKept[2];    /* memory not kept: somebody else had it too; it put out a piece kept longer */
+ static IOLock *         gSurfaceKeptLock;
+ static thread_call_t    gSurfaceClearing;
+@@ -174,6 +182,17 @@
+ 		gSurfaceKept[i].busy = false;
+ 		gSurfaceKept[i].clear = true;
+ 	}
++	for (unsigned i = 0; i < SURFACE_KEPT; ++i) {
++		IOBufferMemoryDescriptor *memory = gScanoutPool[i].memory;
++		if (!memory || gScanoutPool[i].clear || gScanoutPool[i].busy || memory->getRetainCount() != 1)
++			continue;
++		gScanoutPool[i].busy = true;
++		IOLockUnlock(gSurfaceKeptLock);
++		bzero(memory->getBytesNoCopy(), memory->getCapacity());
++		IOLockLock(gSurfaceKeptLock);
++		gScanoutPool[i].busy = false;
++		gScanoutPool[i].clear = true;
++	}
+ 	IOLockUnlock(gSurfaceKeptLock);
+ }
+ 
+@@ -202,6 +221,34 @@
+ 	IOBufferMemoryDescriptor * memory = NULL;
+ 	bool clear = false;
+ 
++	if (gSurfaceScanoutBytes && bytes == gSurfaceScanoutBytes && gSurfaceKeptLock) {
++		IOLockLock(gSurfaceKeptLock);
++		for (int pass = 0; pass < 2 && !memory; ++pass) {
++			for (unsigned i = 0; i < SURFACE_KEPT && !memory; ++i) {
++				if (gScanoutPool[i].memory && !gScanoutPool[i].busy &&
++				    gScanoutPool[i].memory->getRetainCount() == 1 && (pass || gScanoutPool[i].clear)) {
++					memory = gScanoutPool[i].memory;
++					memory->retain(); /* caller's reference, in addition to the pool's */
++					clear = gScanoutPool[i].clear;
++					gScanoutPool[i].clear = false;
++				}
++			}
++		}
++		if (memory) ++gScanoutPoolHits;
++		else ++gScanoutPoolMisses;
++		if ((memory && !(gScanoutPoolHits % 512)) || (!memory && !(gScanoutPoolMisses & (gScanoutPoolMisses - 1))))
++			IOLog("tb375fc-scanout: protected pool hits=%u misses=%u refs=%u/%u/%u/%u\n",
++			    gScanoutPoolHits, gScanoutPoolMisses,
++			    gScanoutPool[0].memory ? gScanoutPool[0].memory->getRetainCount() : 0,
++			    gScanoutPool[1].memory ? gScanoutPool[1].memory->getRetainCount() : 0,
++			    gScanoutPool[2].memory ? gScanoutPool[2].memory->getRetainCount() : 0,
++			    gScanoutPool[3].memory ? gScanoutPool[3].memory->getRetainCount() : 0);
++		IOLockUnlock(gSurfaceKeptLock);
++		if (memory) {
++			if (!clear) bzero(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
++			return memory;
++		}
++	}
+ 	if (bytes >= SURFACE_KEEP_FROM && gSurfaceKeptLock != NULL) {
+ 		IOLockLock(gSurfaceKeptLock);
+ 		for (int pass = 0; pass < 2 && memory == NULL; pass++) {
+@@ -242,6 +289,23 @@
+ {
+ 	IOBufferMemoryDescriptor * evicted = NULL;
+ 
++	if (gSurfaceScanoutBytes && gSurfaceKeptLock) {
++		IOLockLock(gSurfaceKeptLock);
++		for (unsigned i = 0; i < SURFACE_KEPT; ++i) {
++			if (gScanoutPool[i].memory == memory) {
++				gScanoutPool[i].clear = false;
++				memory->release(); /* retain the permanent pool reference */
++				IOLockUnlock(gSurfaceKeptLock);
++				if (gSurfaceClear) {
++					AbsoluteTime deadline;
++					clock_interval_to_deadline(SURFACE_CLEAR_MS, kMillisecondScale, &deadline);
++					thread_call_enter_delayed(gSurfaceClearing, deadline);
++				}
++				return;
++			}
++		}
++		IOLockUnlock(gSurfaceKeptLock);
++	}
+ 	if (memory->getCapacity() >= SURFACE_KEEP_FROM && memory->getRetainCount() != 1) {
+ 		OSIncrementAtomic(&gSurfacesNotKept[0]);
+ 	}
+@@ -907,9 +971,8 @@
+ 		for (unsigned i = 0; i < SURFACE_KEPT; ++i) {
+ 			IOBufferMemoryDescriptor *md = surfaceScanoutMemory();
+ 			if (!md) break;
+-			gSurfaceKept[i].memory = md;
+-			gSurfaceKept[i].clear = true;
+-			gSurfaceKept[i].since = mach_absolute_time();
++			gScanoutPool[i].memory = md;
++			gScanoutPool[i].clear = true;
+ 			IOLog("tb375fc-scanout: reserved surface %u bytes=%llu pa=%#llx\n", i,
+ 			    (uint64_t)gSurfaceScanoutBytes, (uint64_t)md->getPhysicalSegment(0, NULL));
+ 		}

@@ -1,0 +1,22 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -929,9 +929,19 @@
+ 		if (require_rootauth) {
+ 			/* enforce sealedness */
+ 			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
++#if HAKIOS_TB375FC_UFS_RO
++			/*
++			 * TB375FC (as ios-sweet 0029): the kernel boots unsigned from stage0, so there is no
++			 * chain of trust for a sealed root to extend. Report and continue unsealed.
++			 */
++			if (autherr) {
++				printf("TB375FC: root volume is not authenticated (error %d); continuing unsealed\n", autherr);
++			}
++#else
+ 			if (autherr) {
+ 				panic("rootvp not authenticated after mounting");
+ 			}
++#endif
+ 		}
+ 	}
+ 

@@ -1,0 +1,38 @@
+--- a/osfmk/arm64/loader_return.c
++++ b/osfmk/arm64/loader_return.c
+@@ -59,6 +59,8 @@
+ extern void hakios_camera_quiesce(void);
+ extern void hakios_mic_quiesce(void);
+ extern void hakios_ufs_quiesce(void);
++extern void tb375fc_prepare_return(void) __attribute__((weak));
++extern void tb375fc_stop_usb_now(void) __attribute__((weak));
+ extern void hakios_var_save_on_return(void);   /* drivers/storage/hakios.ufs.c: the data volume into the flash */
+ void loader_checkpoint(uint64_t n);
+ 
+@@ -451,7 +453,7 @@
+ static void
+ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+ {
+-	static const char banner[] = "\n--- loader_return_after expired ---\n";
++	static const char banner[] = "\n--- loader orderly return ---\n";
+ 	uint32_t cpu = 0, as_panic = 0;
+ 
+ 	for (const char *c = banner; *c; c++) {
+@@ -459,7 +461,9 @@
+ 	}
+ 	PE_parse_boot_argn("return_panic", &as_panic, sizeof(as_panic));
+ 	if (!as_panic) {
++		if (tb375fc_prepare_return) tb375fc_prepare_return();
+ 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
++		if (tb375fc_stop_usb_now) tb375fc_stop_usb_now();
+ 		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
+ 		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
+@@ -533,7 +537,9 @@
+ 		for (const char *c = banner; *c; c++) {
+ 			loader_log_putc(*c);
+ 		}
++		if (tb375fc_prepare_return) tb375fc_prepare_return();
+ 		hakios_var_save_on_return();
++		if (tb375fc_stop_usb_now) tb375fc_stop_usb_now();
+ 		hakios_adreno_stop();
+ 		hakios_wifi_stop();

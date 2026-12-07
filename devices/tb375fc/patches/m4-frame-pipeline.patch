@@ -1,0 +1,79 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -372,6 +372,9 @@ tbFrameMark(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int
+ }
+ SYSCTL_PROC(_kern_hakios, OID_AUTO, tb_fb_mark, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+     NULL, 0, tbFrameMark, "I", "TB375FC: bracket an on-device gesture in the USB frame timeline");
++struct TBFrameTrace {
++	uint64_t arrived, queued, picked, gpu;
++};
+ struct TBMaliFence {
+ 	int count;
+ 	uint64_t entries[3 * 24];
+@@ -503,6 +506,7 @@ public:
+ 	uint8_t         fSwap[SWAP_QUEUE][SWAP_SIZE];   /* the swaps on their way to the panel (fb_queue), from fSwapFirst on */
+ 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
+ 	TBMaliFence fSwapMaliFence[SWAP_QUEUE];
++	TBFrameTrace fSwapTrace[SWAP_QUEUE];
+ 	unsigned        fSwapFirst, fSwapsWaiting;
+ 	/*
+ 	 * ... and not whenever the GPU happens to be done, but on a beat of the refresh rate
+@@ -561,7 +565,7 @@ public:
+ 	void publishRefresh(void);
+ 	MiniIOSurface * defaultSurface(void);
+ 	void present(const uint8_t * swap);
+-	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
++	void show(const uint8_t * swap, MiniIOSurface ** surfaces, const TBFrameTrace *trace);
+ 	void settle(const uint8_t * swap, MiniIOSurface ** surfaces);
+ 	bool fSettling;                 /* drawing the last frame again, filtered (fb_filter=2) */
+ 	void presenter(void);
+@@ -1411,6 +1415,7 @@ void
+ IOMobileFramebuffer::present(const uint8_t * swap)
+ {
+ 	AbsoluteTime deadline;
++	const uint64_t arrived = mach_absolute_time();
+ 	TBMaliFence fence = {};
+ 	if (gTBMaliFence && mali_fence_take) fence.count = mali_fence_take(fence.entries, 24);
+ 
+@@ -1444,6 +1449,7 @@ IOMobileFramebuffer::present(const uint8_t * swap)
+ 
+ 		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+ 	}
++	fSwapTrace[slot] = {arrived, mach_absolute_time(), 0, 0};
+ 	fSwapsWaiting++;
+ 	IOLockWakeup(fSwapLock, fSwap, true);
+ 	IOLockUnlock(fSwapLock);
+@@ -1503,9 +1509,12 @@ IOMobileFramebuffer::presenter(void)
+ 		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
+ 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
+ 		TBMaliFence fence = fSwapMaliFence[fSwapFirst];
++		TBFrameTrace trace = fSwapTrace[fSwapFirst];
+ 		IOLockUnlock(fSwapLock);
++		trace.picked = mach_absolute_time();
+ 		bool complete = tbMaliFenceWait(&fence);
+-		if (complete) show(swap, surfaces);
++		trace.gpu = mach_absolute_time();
++		if (complete) show(swap, surfaces, &trace);
+ 		else {
+ 			IOLockLock(fSwapLock);
+ 			fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+@@ -1606,7 +1615,7 @@ tbScanoutProbe(MiniIOSurface *s, const int32_t *src, const int32_t *dst)
+ 
+ /* A swap's surfaces onto the panel, once the GPU is done with them. */
+ void
+-IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
++IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const TBFrameTrace *trace)
+ {
+ 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
+ 	uint64_t began = mach_absolute_time(), nanos, ready, shown, drawn;
+@@ -1736,6 +1745,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 	if (gTBFrameTimeline)
+ 		IOLog("tb375fc-frame: shown %u ready %llu shown %llu done %llu\n", swapWord(swap, SWAP_ID),
+ 		    micros(ready), micros(shown), micros(drawn));
++	if (gTBFrameTimeline > 1)
++		IOLog("tb375fc-frame: pipeline %u arrived %llu queued %llu picked %llu gpu %llu ready %llu shown %llu done %llu\n",
++		    swapWord(swap, SWAP_ID), micros(trace->arrived), micros(trace->queued), micros(trace->picked),
++		    micros(trace->gpu), micros(ready), micros(shown), micros(drawn));
+ 	if (gTouchLat) {
+ 		hakios_tl("tl: v %u ready %llu shown %llu done %llu\n", swapWord(swap, SWAP_ID), micros(ready), micros(shown),
+ 		    micros(drawn));

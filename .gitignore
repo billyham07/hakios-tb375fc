@@ -1,0 +1,14 @@
+/work/
+__pycache__/
+*.pyc
+*.pyo
+*.bak
+*.orig
+*.rej
+*~
+.DS_Store
+
+# Device-extracted proprietary firmware / calibration blobs (must be extracted from the device at build time)
+devices/tb375fc/drivers/gpu/tb375fc_csffw.inc
+devices/tb375fc/drivers/wifi/tb375fc_wifi_nvram.h
+devices/tb375fc/drivers/audio/tb375fc_amp_data.inc

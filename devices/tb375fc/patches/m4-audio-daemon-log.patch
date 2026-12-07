@@ -1,0 +1,12 @@
+--- a/mkjobs.py
++++ b/mkjobs.py
+@@ -268,6 +268,9 @@
+     with open(f'{src}/{label}.plist', 'rb') as f:
+         job = plistlib.load(f)
+     job['StandardErrorPath'] = '/dev/console'
++    if label == 'com.apple.mediaserverd' and os.environ.get('TB375FC_AUDIO_LOG'):
++        job['StandardErrorPath'] = '/private/var/tmp/tb375fc-mediaserverd.log'
++        job['StandardOutPath'] = job['StandardErrorPath']
+     # a job that is named is wanted, whatever hardware it says it is for: wifid's asks for a node "wlan" in the
+     # device tree, which the loader's tree does not have yet
+     job.pop('_LimitLoadToDeviceTree', None)

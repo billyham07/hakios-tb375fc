@@ -1,0 +1,23 @@
+--- a/iokit/Kernel/IOMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOMemoryDescriptor.cpp
+@@ -5194,8 +5194,18 @@
+ #if DEBUG || DEVELOPMENT
+ 		if ((kIOMemoryTypeUPL != type)
+ 		    && pmap_has_managed_page((ppnum_t) atop_64(physAddr), (ppnum_t) atop_64(physAddr + segLen - 1))) {
+-			OSReportWithBacktrace("IOMemoryDescriptor physical with managed page 0x%qx:0x%qx",
+-			    physAddr, (uint64_t)segLen);
++			/* TB375FC Mali WC aliases intentionally map owned, wired RAM through
++			 * a physical descriptor (the allocating descriptor stays alive).
++			 * Keep the first diagnostic; thousands of identical stack walks per
++			 * frame dominate the development kernel's render time. Other mapping
++			 * types keep the original diagnostic. No mapping behavior is changed. */
++			static SInt32 maliWCManagedReports;
++			bool wcAlias = addressMap == kernel_map &&
++			    (options & kIOMapCacheMask) == kIOMapWriteCombineCache;
++			if (!wcAlias || OSIncrementAtomic(&maliWCManagedReports) == 0) {
++				OSReportWithBacktrace("IOMemoryDescriptor physical with managed page 0x%qx:0x%qx",
++				    physAddr, (uint64_t)segLen);
++			}
+ 		}
+ #endif /* DEBUG || DEVELOPMENT */
+ 

@@ -1,0 +1,48 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 2cc442e..ec30763 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1351,6 +1351,26 @@ handle_sw_step_debug(arm_saved_state_t *state)
+ 	__builtin_unreachable();
+ }
+ 
++/* TB375FC: one line per user exception (first 8 per boot) so a dying PID1 leaves PC/ESR/FAR in the log. */
++void tb375fc_report_user_exception(exception_type_t exc, mach_exception_data_t code, mach_msg_type_number_t cnt);
++void
++tb375fc_report_user_exception(exception_type_t exc, mach_exception_data_t code, mach_msg_type_number_t cnt)
++{
++	static int reported;
++	thread_t th = current_thread();
++	arm_saved_state_t *ss = th->machine.upcb;
++
++	if (reported >= 8 || ss == NULL) {
++		return;
++	}
++	reported++;
++	printf("tb375fc-user-exc: pid %d exc %d code 0x%llx 0x%llx pc 0x%llx lr 0x%llx sp 0x%llx esr 0x%llx far 0x%llx cpsr 0x%x\n",
++	    task_pid(current_task()), exc, (unsigned long long)code[0], (unsigned long long)(cnt > 1 ? code[1] : 0),
++	    (unsigned long long)get_saved_state_pc(ss), (unsigned long long)get_saved_state_lr(ss),
++	    (unsigned long long)get_saved_state_sp(ss), (unsigned long long)get_saved_state_esr(ss),
++	    (unsigned long long)get_saved_state_far(ss), (unsigned)get_saved_state_cpsr(ss));
++}
++
+ static void
+ handle_user_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_addr,
+     fault_status_t fault_code, vm_prot_t fault_type, expected_fault_handler_t expected_fault_handler)
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 809dafa..f596559 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -789,6 +799,12 @@ exception_triage(
+ 	task_t   task   = current_task();
+ 
+ 	assert(codeCnt > 0);
++#if defined(__arm64__)
++	{
++		extern void tb375fc_report_user_exception(exception_type_t, mach_exception_data_t, mach_msg_type_number_t);
++		tb375fc_report_user_exception(exception, code, codeCnt);
++	}
++#endif
+ 
+ 	if (VM_MAP_PAGE_SIZE(task->map) < PAGE_SIZE) {
+ 		DEBUG4K_EXC("thread %p task %p map %p exception %d codes 0x%llx 0x%llx\n",

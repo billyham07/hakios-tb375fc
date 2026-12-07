@@ -1,0 +1,26 @@
+# --resident --network prepends the clock service; system wifid owns credentials.
+# Keep a live terminal in development rounds (same Procursus/OpenSSH setup as ipad-ssh-resident.jobs).
+/var/jb/bin/sh /var/jb/prep.sh
+/var/jb/usr/sbin/sshd -D -e -h /var/root/.ssh/ssh_host_ed25519_key -o UsePAM=no -o PasswordAuthentication=no -o PermitRootLogin=prohibit-password -o AuthorizedKeysFile=/var/root/.ssh/authorized_keys &
+/redwood/bin/hello_dyn iPadOS resident Wi-Fi regression
+/redwood/bin/rwtouch wait 140
+/redwood/bin/app-launch net example.com
+/redwood/bin/net_test fetch https://example.com/ &
+/redwood/bin/rwtouch wait 40
+/redwood/bin/app-launch shot 41
+/redwood/bin/tb375fc-wifid reconnect
+/redwood/bin/rwtouch wait 35
+/redwood/bin/app-launch net example.com
+/redwood/bin/tb375fc-wifid off
+/redwood/bin/rwtouch wait 15
+/redwood/bin/tb375fc-wifid on
+/redwood/bin/rwtouch wait 40
+/redwood/bin/app-launch net example.com
+/redwood/bin/rwtouch wait 180
+/redwood/bin/net_test fetch https://example.com/ &
+/redwood/bin/app-launch status SpringBoard
+/redwood/bin/app-launch shot 42
+/redwood/bin/rwtouch wait 180
+/redwood/bin/app-launch net example.com
+/redwood/bin/net_test fetch https://example.com/ &
+/redwood/bin/app-launch shot 43

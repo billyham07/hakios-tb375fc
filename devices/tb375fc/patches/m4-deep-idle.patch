@@ -1,0 +1,558 @@
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -481,6 +481,11 @@
+  *	Routine:	cpu_idle
+  *	Function:
+  */
++#if defined(GENERIC_PSCI_SMP)
++extern bool psci_deep_idle(cpu_data_t *cdp);
++extern void psci_deep_idle_stage(uint32_t stage);
++#endif
++
+ void __attribute__((noreturn))
+ cpu_idle(void)
+ {
+@@ -593,6 +598,10 @@
+ #if HAS_RETENTION_STATE
+ 		arm64_retention_wfi();
+ #else
++#if defined(GENERIC_PSCI_SMP)
++		/* TB375FC deep idle: power the core down through PSCI (psci_smp.c); false = plain WFI */
++		if (!psci_deep_idle(cpu_data_ptr))
++#endif
+ 		__builtin_arm_wfi();
+ #endif
+ 
+@@ -643,6 +652,11 @@
+ 
+ 	assert(exception_stack_pointer() != 0);
+ 
++#if defined(GENERIC_PSCI_SMP)
++	if (from_reset) {
++		psci_deep_idle_stage(5);
++	}
++#endif
+ 	/* Back from WFI, unlock OSLAR and EDLAR. */
+ 	if (from_reset) {
+ 		configure_coresight_registers(cpu_data_ptr);
+@@ -675,6 +689,11 @@
+ 	kasan_unpoison_curstack(false);
+ #endif /* KASAN_TBI */
+ 
++#if defined(GENERIC_PSCI_SMP)
++	if (from_reset) {
++		psci_deep_idle_stage(6);
++	}
++#endif
+ 	Idle_load_context();
+ }
+ 
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -860,5 +860,13 @@
+ 
+ 	fiq_context_init(FALSE);
+ 
++#if defined(GENERIC_PSCI_SMP)
++	{
++		/* TB375FC deep idle: GIC CPU interface and timer compare are lost with the core's power */
++		extern void psci_deep_idle_resume(cpu_data_t *cdp);
++		psci_deep_idle_resume(cpu_data_ptr);
++	}
++#endif
++
+ 	cpu_idle_exit(TRUE);
+ }
+--- a/osfmk/arm64/gic_v3_irq.c
++++ b/osfmk/arm64/gic_v3_irq.c
+@@ -579,6 +579,50 @@
+ 	}
+ }
+ 
++/*
++ * TB375FC deep idle: a core that PSCI CPU_SUSPEND powered down comes back without its
++ * system-register CPU interface (the redistributor's PPI/SGI state stays). Same values as below.
++ */
++uint64_t gic_resume_ctlr_seen;
++uint64_t gic_v3_irq_cpu_resume(void);
++uint64_t
++gic_v3_irq_cpu_resume(void)
++{
++	vm_offset_t gicr = gicr_cpu_base[cpu_number()];
++	uint64_t seen = 0;
++
++	__builtin_arm_wsr64("ICC_SRE_EL1", __builtin_arm_rsr64("ICC_SRE_EL1") | 1);
++	__builtin_arm_isb(ISB_SY);
++	if (gicr != 0) {
++		uint32_t waker = gic_read32(gicr + GICR_WAKER);
++		uint32_t mine = (1u << GIC_INTID_VTIMER) | (1u << GIC_SGI_SIGNAL) | (1u << GIC_SGI_STOP);
++		seen = ((uint64_t)waker << 32) | gic_read32(gicr + GICR_ISENABLER0);
++		if (waker & (GICR_WAKER_PROCSLEEP | GICR_WAKER_CHILDASLEEP)) {
++			gic_write32(gicr + GICR_WAKER, waker & ~GICR_WAKER_PROCSLEEP);
++			while (gic_read32(gicr + GICR_WAKER) & GICR_WAKER_CHILDASLEEP) {
++			}
++		}
++		/* the redistributor's SGI/PPI frame may have lost power with the core: set it up again */
++		if (!gic_ns_group_view) {
++			gic_write32(gicr + GICR_IGROUPR0, gic_read32(gicr + GICR_IGROUPR0) | mine);
++			gic_write32(gicr + GICR_IGRPMODR0, gic_read32(gicr + GICR_IGRPMODR0) & ~mine);
++		}
++		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_SGI_SIGNAL)) = gic_timer_isolated ? 0 : GIC_PRIORITY_DEFAULT;
++		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_SGI_STOP)) = gic_timer_isolated ? 0 : GIC_PRIORITY_DEFAULT;
++		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) = gic_timer_isolated ? 0 : GIC_PRIORITY_DEFAULT;
++		gic_write32(gicr + GICR_ISENABLER0, mine);
++		__builtin_arm_dsb(DSB_SY);
++	}
++	gic_resume_ctlr_seen = __builtin_arm_rsr64("ICC_CTLR_EL1");
++	__builtin_arm_wsr64("ICC_CTLR_EL1", gic_resume_ctlr_seen & ~(uint64_t)0x3);   /* CBPR 0, EOImode 0 */
++	__builtin_arm_wsr64("ICC_AP1R0_EL1", 0);
++	__builtin_arm_wsr64("ICC_PMR_EL1", (gic_timer_isolated && !gic_resident) ? 0x90 : 0xff);
++	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);
++	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);
++	__builtin_arm_isb(ISB_SY);
++	return seen;
++}
++
+ /* Per-CPU bring-up: every processor calls this for itself, the boot processor first. */
+ void
+ gic_v3_irq_cpu_init(void)
+--- a/osfmk/arm64/psci_smp.c
++++ b/osfmk/arm64/psci_smp.c
+@@ -384,4 +384,437 @@
+ 	}
+ }
+ 
++
++/*
++ * TB375FC deep idle (buntOS patches 0193-0195 on the same tablet, Linux cpuidle-psci): an idle core
++ * other than the boot processor asks the firmware for CPU_SUSPEND with the stock device tree's
++ * cpu-off state (power_state 0x00010000: power down, state id 0). It comes back through the reset
++ * vector, as from CPU_ON, into resume_idle_cpu -> arm_init_idle_cpu() -> psci_deep_idle_resume().
++ * The core's own timer stops while it is down, so the boot processor never powers down and wakes
++ * the others with an IPI at their deadlines (Linux's hrtimer broadcast does the same; buntOS keeps
++ * the SoC systimer off). EL3 accepts CPU_SUSPEND only once MCUPM has its time base: written once,
++ * after EL3 sets AP_READY on the first call (buntOS 0194). kern.tbidle (cpu mask, 0 = off).
++ */
++#define PSCI_CPU_SUSPEND        0xC4000001u
++#ifndef EndOfAllTime
++#define EndOfAllTime            0xFFFFFFFFFFFFFFFFULL
++#endif
++extern void resume_idle_cpu(void);
++extern uint64_t gic_v3_irq_cpu_resume(void);
++extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
++extern void timer_resync_deadlines(void);
++
++#define SYST_PHYS               0x1cc10000ull   /* MT6897 systimer@1cc10000, 13 MHz == CNTFRQ */
++#define SYST_CON                0x40u
++#define SYST_VAL                0x44u
++#define SYST_INTID              362u            /* GIC SPI 330 + 32 */
++
++static uint32_t di_mask;                        /* cpus allowed to power down (0..7 when systimer ready) */
++static uint32_t di_param = 0x00010000u, di_min_us = 5000, di_exit_us = 400;
++static uint64_t di_min_abs, di_exit_abs, di_entry_pa, di_resume_pa;
++static uint64_t di_deadline[MAX_CPUS];          /* wake this cpu by then (0 = not down or no deadline) */
++static uint64_t di_saved_reset[MAX_CPUS];
++static uint32_t di_enter[MAX_CPUS], di_resumed[MAX_CPUS], di_returned[MAX_CPUS], di_short[MAX_CPUS], di_kicks[MAX_CPUS];
++static int64_t  di_last_status;
++static uint64_t di_gic_seen[MAX_CPUS];         /* WAKER:ISENABLER0 found at the last resume */
++static uint64_t di_last_ms[MAX_CPUS];          /* uptime of the last entry */
++static uint32_t di_sh_lt1[MAX_CPUS], di_sh_lt3[MAX_CPUS], di_sh_arm[MAX_CPUS];
++static vm_offset_t di_syst;
++static uint32_t di_syst_ready, di_syst_arms, di_syst_irqs;
++static uint64_t di_syst_armed_dl;
++static volatile uint32_t di_bc_lock;
++
++static inline void
++di_lock_acq(void)
++{
++	while (!os_atomic_cmpxchg(&di_bc_lock, 0u, 1u, acquire)) {
++		__builtin_arm_yield();
++	}
++}
++
++static inline void
++di_lock_rel(void)
++{
++	os_atomic_store(&di_bc_lock, 0u, release);
++}
++
++static void
++di_syst_stop_locked(void)
++{
++	if (!di_syst) {
++		return;
++	}
++	*(volatile uint32_t *)(di_syst + SYST_CON) = 1u;
++	*(volatile uint32_t *)(di_syst + SYST_CON) = 0x11u;
++	*(volatile uint32_t *)(di_syst + SYST_CON) = 0u;
++	__builtin_arm_dsb(DSB_SY);
++	di_syst_armed_dl = 0;
++}
++
++/* Arm MT6897 13 MHz systimer for the earliest sleeping CPU deadline. Returns false if caller already expired. */
++static bool
++di_syst_arm_locked(uint64_t now, int self_cpu)
++{
++	uint64_t min_dl = 0;
++	int maxc = ml_get_max_cpu_number();
++	for (int c = 0; c <= maxc && c < MAX_CPUS; c++) {
++		uint64_t d = di_deadline[c];
++		if (d == 0) {
++			continue;
++		}
++		if (d <= now) {
++			di_deadline[c] = 0;
++			if (c == self_cpu) {
++				return false;
++			}
++			di_kicks[c]++;
++			cpu_signal(cpu_datap(c), SIGPnop, NULL, NULL);
++			continue;
++		}
++		if (min_dl == 0 || d < min_dl) {
++			min_dl = d;
++		}
++	}
++	if (min_dl == 0) {
++		if (di_syst_armed_dl != 0) {
++			di_syst_stop_locked();
++		}
++		return true;
++	}
++	if (di_syst_armed_dl == 0 || min_dl < di_syst_armed_dl) {
++		uint64_t delta = min_dl - now;
++		if (delta < 130ull) {
++			delta = 130ull;                 /* >= 10 us */
++		}
++		if (delta > 0x7fffffffull) {
++			delta = 0x7fffffffull;
++		}
++		*(volatile uint32_t *)(di_syst + SYST_CON) = 1u;
++		*(volatile uint32_t *)(di_syst + SYST_VAL) = (uint32_t)delta;
++		*(volatile uint32_t *)(di_syst + SYST_CON) = 3u;
++		__builtin_arm_dsb(DSB_SY);
++		di_syst_armed_dl = min_dl;
++		di_syst_arms++;
++	}
++	return true;
++}
++
++static void
++di_syst_irq(__unused void *ctx, __unused uint32_t intid)
++{
++	int me = cpu_number();
++	di_lock_acq();
++	di_syst_stop_locked();
++	di_syst_irqs++;
++	uint64_t now = mach_absolute_time();
++	(void)di_syst_arm_locked(now, me);
++	di_lock_rel();
++}
++/* where each core is, written through to memory: 1 before the SMC, 2 back from it, 3 resume entry, 4 resumed */
++static struct { volatile uint32_t stage, n; uint64_t ctlr, rpr, hppir, daif, ms, pad[2]; } di_crumb[MAX_CPUS] __attribute__((aligned(64)));
++extern uint64_t gic_resume_ctlr_seen;
++static void
++di_mark(int cpu, uint32_t stage)
++{
++	di_crumb[cpu].stage = stage;
++	di_crumb[cpu].n++;
++	__builtin_arm_dsb(DSB_SY);
++	__asm__ volatile ("dc civac, %0" :: "r"(&di_crumb[cpu]) : "memory");
++	__builtin_arm_dsb(DSB_SY);
++}
++static uint32_t di_tb_written, di_hooked;
++static vm_offset_t di_mcupm;
++
++#define MCUPM_PHYS              0x0c0bf000ull   /* buntOS: mcupm@c0bf600, 0xa00 */
++#define MCUPM_OFF               0x600
++#define MCUPM_SLOT(m, s)        (MCUPM_OFF + (m) * 0xa0 + (s) * 4)
++
++static uint32_t
++di_mcupm_read(uint32_t off)
++{
++	return di_mcupm ? *(volatile uint32_t *)(di_mcupm + off) : 0;
++}
++
++/* buntOS 0194 mtk_mcupm_probe(): tick high/low, then time low/high, version 1 in bits 31:28 of the highs */
++static void
++di_mcupm_timebase(void)
++{
++	uint64_t tick = __builtin_arm_rsr64("CNTPCT_EL0"), ns;
++	uint32_t ver = 1u << 28;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	*(volatile uint32_t *)(di_mcupm + MCUPM_SLOT(4, 12)) = (uint32_t)(tick >> 32) | ver;
++	*(volatile uint32_t *)(di_mcupm + MCUPM_SLOT(4, 13)) = (uint32_t)tick;
++	*(volatile uint32_t *)(di_mcupm + MCUPM_SLOT(4, 15)) = (uint32_t)ns;
++	*(volatile uint32_t *)(di_mcupm + MCUPM_SLOT(4, 14)) = (uint32_t)(ns >> 32) | ver;
++	__builtin_arm_dsb(DSB_SY);
++}
++
++static uint64_t
++di_next(uint64_t now)
++{
++	uint64_t m = 0;
++	for (int c = 1; c <= ml_get_max_cpu_number() && c < MAX_CPUS; c++) {
++		uint64_t d = os_atomic_load(&di_deadline[c], relaxed);
++		if (d != 0 && (m == 0 || d < m)) {
++			m = d;
++		}
++	}
++	return m == 0 ? 0 : (m > now ? m - now : 1);
++}
++
++static void
++di_kick_expired(uint64_t now)
++{
++	for (int c = 1; c <= ml_get_max_cpu_number() && c < MAX_CPUS; c++) {
++		uint64_t d = os_atomic_load(&di_deadline[c], relaxed);
++		if (d != 0 && d <= now && os_atomic_cmpxchg(&di_deadline[c], d, 0, relaxed)) {
++			di_kicks[c]++;
++			cpu_signal(cpu_datap(c), SIGPnop, NULL, NULL);
++		}
++	}
++}
++
++/* the boot processor's idle hooks: sleep no later than the earliest deadline of a core that is down */
++static void
++di_keeper_idle(__unused cpu_id_t id, __unused boolean_t enter, uint64_t *ticks)
++{
++	uint64_t now = mach_absolute_time();
++	di_kick_expired(now);
++	*ticks = di_next(now);
++}
++
++static void
++di_keeper_timer(__unused void *refcon, uint64_t *ticks)
++{
++	uint64_t now = mach_absolute_time();
++	di_kick_expired(now);
++	*ticks = di_next(now);
++}
++
++bool psci_deep_idle(cpu_data_t *cdp);
++bool
++psci_deep_idle(cpu_data_t *cdp)
++{
++	int cpu = cdp->cpu_number;
++	uint64_t now, pop, dl;
++	int64_t status;
++
++	if (__probable(di_mask == 0) || cpu < 0 || cpu >= MAX_CPUS || !(di_mask & (1u << cpu)) || psci_smp_stopping) {
++		return false;
++	}
++	if (cpu == 0 && !di_syst_ready) {
++		return false;
++	}
++	now = mach_absolute_time();
++	pop = cdp->rtcPop;
++	if (pop != EndOfAllTime && pop < now + di_min_abs) {
++		di_short[cpu]++;
++		if (pop <= now + 13000ull) {
++			di_sh_lt1[cpu]++;
++		} else {
++			di_sh_lt3[cpu]++;
++		}
++		return false;
++	}
++	dl = (pop == EndOfAllTime) ? 0 : pop - di_exit_abs;
++	if (di_syst_ready) {
++		di_lock_acq();
++		di_deadline[cpu] = dl;
++		bool ok = di_syst_arm_locked(now, cpu);
++		di_lock_rel();
++		if (!ok) {
++			di_short[cpu]++;
++			di_sh_arm[cpu]++;
++			return false;
++		}
++	} else {
++		os_atomic_store(&di_deadline[cpu], dl, relaxed);
++		if (dl != 0) {
++			cpu_data_t *k = cpu_datap(0);
++			uint64_t kd = k->idle_timer_deadline;
++			if (kd == 0 || dl < kd) {
++				cpu_signal(k, SIGPnop, NULL, NULL);   /* let the keeper take the earlier deadline */
++			}
++		}
++	}
++
++	di_saved_reset[cpu] = cdp->cpu_reset_handler;
++	cdp->cpu_reset_handler = di_resume_pa;
++	CleanPoC_DcacheRegion((vm_offset_t)cdp, sizeof(cpu_data_t));
++	__builtin_arm_dsb(DSB_SY);
++	di_enter[cpu]++;
++	{
++		uint64_t ns;
++		absolutetime_to_nanoseconds(now, &ns);
++		di_last_ms[cpu] = ns / 1000000;
++	}
++
++	di_mark(cpu, 1);
++	status = psci_call(PSCI_CPU_SUSPEND, di_param, di_entry_pa, 0);
++	di_mark(cpu, 2);
++
++	/* back without a power-down: a pending interrupt, or EL3 refused */
++	cdp->cpu_reset_handler = di_saved_reset[cpu];
++	if (di_syst_ready) {
++		di_lock_acq();
++		di_deadline[cpu] = 0;
++		di_lock_rel();
++	} else {
++		os_atomic_store(&di_deadline[cpu], 0, relaxed);
++	}
++	di_returned[cpu]++;
++	di_last_status = status;
++	if (!di_tb_written && di_mcupm && di_mcupm_read(MCUPM_SLOT(3, 0)) != 0 &&
++	    os_atomic_cmpxchg(&di_tb_written, 0, 1, relaxed)) {
++		di_mcupm_timebase();
++	}
++	return true;
++}
++
++void psci_deep_idle_resume(cpu_data_t *cdp);
++void
++psci_deep_idle_resume(cpu_data_t *cdp)
++{
++	int cpu = cdp->cpu_number;
++
++	if (cpu >= 0 && cpu < MAX_CPUS) {
++		di_mark(cpu, 3);
++	}
++	uint64_t seen = gic_v3_irq_cpu_resume();
++	if (cpu >= 0 && cpu < MAX_CPUS) {
++		di_gic_seen[cpu] = seen;
++		cdp->cpu_reset_handler = di_saved_reset[cpu];
++		if (di_syst_ready) {
++			di_lock_acq();
++			di_deadline[cpu] = 0;
++			di_lock_rel();
++		} else {
++			os_atomic_store(&di_deadline[cpu], 0, relaxed);
++		}
++		di_resumed[cpu]++;
++	}
++	cdp->rtcPop = 0;                /* the compare register is gone: program it again */
++	timer_resync_deadlines();
++	if (cpu >= 0 && cpu < MAX_CPUS) {
++		uint64_t ns;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++		di_crumb[cpu].ctlr = gic_resume_ctlr_seen;
++		di_crumb[cpu].rpr = __builtin_arm_rsr64("ICC_RPR_EL1");
++		di_crumb[cpu].hppir = __builtin_arm_rsr64("ICC_HPPIR1_EL1");
++		di_crumb[cpu].daif = __builtin_arm_rsr64("DAIF");
++		di_crumb[cpu].ms = ns / 1000000;
++		di_mark(cpu, 4);
++	}
++}
++
++/* later stages of the way back (cpu_idle_exit, machine_idle): only after a resume */
++void psci_deep_idle_stage(uint32_t stage);
++void
++psci_deep_idle_stage(uint32_t stage)
++{
++	int cpu = cpu_number();
++	if (cpu >= 0 && cpu < MAX_CPUS && di_crumb[cpu].stage >= 4 && di_crumb[cpu].stage < stage) {
++		di_mark(cpu, stage);
++	}
++}
++
++/* kern.tbidle_kick: an IPI to one core, to see whether it wakes */
++int psci_deep_idle_kick(int cpu);
++int
++psci_deep_idle_kick(int cpu)
++{
++	if (cpu < 0 || cpu > ml_get_max_cpu_number() || cpu_datap(cpu) == NULL) {
++		return 22;
++	}
++	cpu_signal(cpu_datap(cpu), SIGPnop, NULL, NULL);
++	return 0;
++}
++
++/* bsd side (tb375fc_dvfs.h sysctls) */
++int psci_deep_idle_set(uint32_t mask, uint32_t param, uint32_t min_us);
++int
++psci_deep_idle_set(uint32_t mask, uint32_t param, uint32_t min_us)
++{
++	if (di_entry_pa == 0 && mask == 0) {
++		return 0;               /* never switched on: nothing to undo */
++	}
++	if (di_entry_pa == 0) {
++		di_entry_pa = ml_static_vtop((vm_offset_t)&LowResetVectorBase);
++		di_resume_pa = ml_static_vtop((vm_offset_t)&resume_idle_cpu);
++		nanoseconds_to_absolutetime((uint64_t)di_exit_us * 1000, &di_exit_abs);
++		di_mcupm = ml_io_map(MCUPM_PHYS, 0x1000);
++	}
++	if (mask != 0 && !di_syst_ready) {
++		if (!di_syst) {
++			di_syst = ml_io_map(SYST_PHYS, 0x1000);
++		}
++		if (di_syst) {
++			boolean_t irq = ml_set_interrupts_enabled(FALSE);
++			di_lock_acq();
++			di_syst_stop_locked();
++			di_lock_rel();
++			ml_set_interrupts_enabled(irq);
++			if (gic_v3_spi_attach(SYST_INTID, false, di_syst_irq, NULL) == KERN_SUCCESS) {
++				di_syst_ready = 1;
++				printf("psci: MT6897 systimer@0x%llx INTID %u attached\n", SYST_PHYS, SYST_INTID);
++			}
++		}
++	}
++	if (param != 0) {
++		di_param = param;
++	}
++	if (min_us != 0) {
++		di_min_us = min_us;
++	}
++	nanoseconds_to_absolutetime((uint64_t)di_min_us * 1000, &di_min_abs);
++	if (!di_hooked && mask != 0 && !di_syst_ready) {
++		cpu_data_t *k = cpu_datap(0);
++		k->idle_timer_refcon = NULL;
++		k->idle_timer_notify = di_keeper_timer;
++		k->cpu_idle_notify = di_keeper_idle;
++		di_hooked = 1;
++	}
++	CleanPoC_DcacheRegion((vm_offset_t)&di_entry_pa, sizeof(di_entry_pa));
++	uint32_t eff = di_syst_ready ? (mask & 0xffu) : (mask & 0xfeu);
++	os_atomic_store(&di_mask, eff, release);
++	if (eff == 0 && di_syst_ready) {
++		boolean_t irq = ml_set_interrupts_enabled(FALSE);
++		di_lock_acq();
++		for (int c = 0; c < MAX_CPUS; c++) {
++			di_deadline[c] = 0;
++		}
++		di_syst_stop_locked();
++		di_lock_rel();
++		ml_set_interrupts_enabled(irq);
++	}
++	int me = cpu_number();
++	for (int c = 0; c <= ml_get_max_cpu_number() && c < MAX_CPUS; c++) {
++		if (!(eff & (1u << c)) && c != me && cpu_datap(c) != NULL) {
++			cpu_signal(cpu_datap(c), SIGPnop, NULL, NULL);
++		}
++	}
++	printf("psci: deep idle mask 0x%x param 0x%x min %u us syst=%u entry 0x%llx resume 0x%llx ap_ready 0x%x\n",
++	    di_mask, di_param, di_min_us, di_syst_ready, di_entry_pa, di_resume_pa, di_mcupm_read(MCUPM_SLOT(3, 0)));
++	return 0;
++}
++
++int psci_deep_idle_stats(char *buf, size_t len);
++int
++psci_deep_idle_stats(char *buf, size_t len)
++{
++	size_t o = 0;
++	o += snprintf(buf + o, len - o, "mask=0x%x param=0x%x min=%u tb=%u ap_ready=0x%x last=%lld syst=%u/%u/%u sh0=%u/%u/%u sh1=%u/%u/%u",
++	    di_mask, di_param, di_min_us, di_tb_written, di_mcupm_read(MCUPM_SLOT(3, 0)), di_last_status,
++	    di_syst_ready, di_syst_arms, di_syst_irqs,
++	    di_sh_lt1[0], di_sh_lt3[0], di_sh_arm[0], di_sh_lt1[1], di_sh_lt3[1], di_sh_arm[1]);
++	for (int c = 0; c <= ml_get_max_cpu_number() && c < MAX_CPUS && o < len - 64; c++) {
++		__asm__ volatile ("dc civac, %0" :: "r"(&di_crumb[c]) : "memory");
++		__builtin_arm_dsb(DSB_SY);
++		o += snprintf(buf + o, len - o, " c%d=%u/%u/%u/%u/%u@%llu s%u#%u", c, di_enter[c], di_resumed[c], di_returned[c], di_short[c], di_kicks[c],
++		    di_last_ms[c], di_crumb[c].stage, di_crumb[c].n);
++	}
++	return (int)o;
++}
++
+ #endif /* defined(GENERIC_PSCI_SMP) */

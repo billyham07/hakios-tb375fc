@@ -1,0 +1,121 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -260,6 +260,25 @@
+ static TUNABLE(uint32_t, gBeam, "fb_beam", 1);
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++/* Boot-only geometry, published before the BSD touch thread starts. Other platforms pass through. */
++static uint32_t gTBPanelW, gTBPanelH, gTBViewX, gTBViewY, gTBViewW, gTBViewH;
++static TUNABLE(uint32_t, gTBAspectFit, "tbfb_fit", 1);
++extern "C" int tb375fc_framebuffer_map_touch(uint32_t panelX, uint32_t panelY, uint32_t *x, uint32_t *y);
++extern "C" int
++tb375fc_framebuffer_map_touch(uint32_t panelX, uint32_t panelY, uint32_t *x, uint32_t *y)
++{
++	*x = panelX; *y = panelY;
++	if (gTBViewW < 2 || gTBViewH < 2) return 1;
++	uint32_t px = (uint32_t)((uint64_t)panelX * (gTBPanelW - 1) / 65535);
++	uint32_t py = (uint32_t)((uint64_t)panelY * (gTBPanelH - 1) / 65535);
++	bool inside = px >= gTBViewX && px < gTBViewX + gTBViewW &&
++	    py >= gTBViewY && py < gTBViewY + gTBViewH;
++	px = px < gTBViewX ? gTBViewX : px >= gTBViewX + gTBViewW ? gTBViewX + gTBViewW - 1 : px;
++	py = py < gTBViewY ? gTBViewY : py >= gTBViewY + gTBViewH ? gTBViewY + gTBViewH - 1 : py;
++	*x = (uint32_t)((uint64_t)(px - gTBViewX) * 65535 / (gTBViewW - 1));
++	*y = (uint32_t)((uint64_t)(py - gTBViewY) * 65535 / (gTBViewH - 1));
++	return inside;
++}
+ static inline uint32_t refreshHz(void);
+ 
+ static void
+@@ -325,6 +344,7 @@
+ 	uint8_t *       fBase;                  /* the boot framebuffer: the panel */
+ 	uint32_t        fPanelWidth, fPanelHeight, fRowBytes;
+ 	uint32_t        fWidth, fHeight;        /* the display as user space sees it */
++	uint32_t        fViewX, fViewY, fViewW, fViewH; /* aspect-fit rectangle on the physical panel */
+ 	MiniIOSurface * fDefaultSurface;
+ 	uint32_t        fSwapID;
+ 	uint32_t        fSwapsShown;
+@@ -578,8 +598,8 @@
+ 	 * write on this target; the same physical extent mapped here works. Do not change
+ 	 * the mapping used by other platforms or the console's own bookkeeping. */
+ 	DTEntry armio;
+-	const void * deviceType;
+-	unsigned deviceTypeSize;
++	const void * deviceType = NULL;
++	unsigned deviceTypeSize = 0;
+ 	if (SecureDTLookupEntry(NULL, "/arm-io", &armio) == kSuccess &&
+ 	    SecureDTGetProperty(armio, "device_type", &deviceType, &deviceTypeSize) == kSuccess &&
+ 	    deviceTypeSize == 7 && memcmp(deviceType, "mt6897", 7) == 0) {
+@@ -619,6 +639,22 @@
+ 				node->release();
+ 			}
+ 		}
++	}
++	fViewX = fViewY = 0;
++	fViewW = fPanelWidth; fViewH = fPanelHeight;
++	if (deviceTypeSize == 7 && deviceType != NULL && memcmp(deviceType, "mt6897", 7) == 0) {
++		if (gTBAspectFit) {
++			if ((uint64_t)fPanelWidth * fHeight > (uint64_t)fPanelHeight * fWidth)
++				fViewW = (uint32_t)((uint64_t)fPanelHeight * fWidth / fHeight);
++			else
++				fViewH = (uint32_t)((uint64_t)fPanelWidth * fHeight / fWidth);
++			fViewX = (fPanelWidth - fViewW) / 2;
++			fViewY = (fPanelHeight - fViewH) / 2;
++		}
++		gTBPanelW = fPanelWidth; gTBPanelH = fPanelHeight;
++		gTBViewX = fViewX; gTBViewY = fViewY; gTBViewW = fViewW; gTBViewH = fViewH;
++		IOLog("MiniIOMobileFramebuffer: TB375FC viewport %u,%u %ux%u on %ux%u, logical %ux%u\n",
++		    fViewX, fViewY, fViewW, fViewH, fPanelWidth, fPanelHeight, fWidth, fHeight);
+ 	}
+ 	fColumn = IONewZero(uint32_t, fPanelWidth);
+ 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
+@@ -1061,10 +1097,10 @@
+ 	 * the rectangle on the panel, worked out in 64 bits: the request's numbers are the caller's, and a
+ 	 * rectangle of billions of rows is not drawn (nor looked at row by row)
+ 	 */
+-	int64_t qx0 = (int64_t) dx * fPanelWidth / fWidth;
+-	int64_t qy0 = (int64_t) dy * fPanelHeight / fHeight;
+-	int64_t qx1 = ((int64_t) dx + dw) * fPanelWidth / fWidth;
+-	int64_t qy1 = ((int64_t) dy + dh) * fPanelHeight / fHeight;
++	int64_t qx0 = fViewX + (int64_t) dx * fViewW / fWidth;
++	int64_t qy0 = fViewY + (int64_t) dy * fViewH / fHeight;
++	int64_t qx1 = fViewX + ((int64_t) dx + dw) * fViewW / fWidth;
++	int64_t qy1 = fViewY + ((int64_t) dy + dh) * fViewH / fHeight;
+ 
+ 	if (qx0 < -DST_LIMIT || qy0 < -DST_LIMIT || qx1 > DST_LIMIT || qy1 > DST_LIMIT) {
+ 		return;
+@@ -1077,7 +1113,8 @@
+ 		return;
+ 	}
+ 	/* nothing of it on the panel: nothing to draw (and the columns below are only worked out for ones that are) */
+-	if (px1 <= 0 || px0 >= (int32_t) fPanelWidth || py1 <= 0 || py0 >= (int32_t) fPanelHeight) {
++	if (px1 <= (int32_t)fViewX || px0 >= (int32_t)(fViewX + fViewW) ||
++	    py1 <= (int32_t)fViewY || py0 >= (int32_t)(fViewY + fViewH)) {
+ 		return;
+ 	}
+ 	/* (blending, a row of the picture mixed from two: room for it, for every one who draws rows) */
+@@ -1115,8 +1152,8 @@
+ 	}
+ 	filter = filter && fBlendRow != NULL;
+ 	/* which pixel of a source row each pixel of a panel row takes: worked out once, not 2.6 million times */
+-	cx0 = px0 < 0 ? 0 : px0;
+-	cx1 = (uint32_t) px1 > fPanelWidth ? (int32_t) fPanelWidth : px1;
++	cx0 = px0 < (int32_t)fViewX ? (int32_t)fViewX : px0;
++	cx1 = px1 > (int32_t)(fViewX + fViewW) ? (int32_t)(fViewX + fViewW) : px1;
+ 	for (int32_t x = cx0; x < cx1; x++) {
+ 		if (filter) {
+ 			int64_t at = sample_at(x - px0, sw, px1 - px0);
+@@ -1139,10 +1176,11 @@
+ 	job.py1 = py1;
+ 	job.cx0 = cx0;
+ 	job.cx1 = cx1;
+-	job.ry0 = py0 < 0 ? 0 : py0;
+-	job.ry1 = py1 > (int32_t) fPanelHeight ? (int32_t) fPanelHeight : py1;
++	job.ry0 = py0 < (int32_t)fViewY ? (int32_t)fViewY : py0;
++	job.ry1 = py1 > (int32_t)(fViewY + fViewH) ? (int32_t)(fViewY + fViewH) : py1;
+ 	job.filter = filter;
+-	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
++	job.unscaled = px1 - px0 == sw && py1 - py0 == sh &&
++	    px0 >= (int32_t)fViewX && px1 <= (int32_t)(fViewX + fViewW);
+ 	job.scan = fSettling ? 0 : fBeamScan;
+ 	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
+ 		drawRows(&job, job.ry0, job.ry1, fBlendRow);

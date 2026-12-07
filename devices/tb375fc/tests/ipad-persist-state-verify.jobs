@@ -1,0 +1,15 @@
+# Persistent system state, round B (verify, no changes): tags 1 home at ~120 s, 2 Settings as it reopens,
+# 3 Settings > Display & Brightness, 4 home after.
+/redwood/bin/hello_dyn iPadOS persistent state: verify
+/redwood/bin/app-launch mark /private/var/tb-mark
+/redwood/bin/rwtouch wait 90
+/redwood/bin/app-launch shot 1
+/redwood/bin/app-launch app com.apple.Preferences
+/redwood/bin/rwtouch wait 10
+/redwood/bin/app-launch shot 2
+/redwood/bin/rwtouch tap 0.10 0.86 wait 4
+/redwood/bin/app-launch shot 3
+/redwood/bin/rwtouch button home wait 6
+/redwood/bin/app-launch shot 4
+/redwood/bin/app-launch status SpringBoard
+/redwood/bin/app-launch mark /private/var/mobile/tb-mark-late

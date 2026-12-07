@@ -1,0 +1,229 @@
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index c622b4c..3acada0 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -246,6 +246,11 @@ PE_init_iokit(void)
+ 	uint32_t        load_kernel_start_value = 0;
+ 	uint32_t        populate_registry_time_value = 0;
+ 
++	{
++		extern void tb375fc_fbcon_late(void);
++		tb375fc_fbcon_late();
++	}
++
+ 	PE_init_printf(TRUE);
+ 
+ 	printf("iBoot version: %s\n", iBoot_version);
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 997a4ab..1bbdf90 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -697,6 +697,185 @@ register_serial_functions(struct pe_serial_functions *fns)
+ 	gPESF = fns;
+ }
+ 
++/*****************************************************************************/
++
++/*
++ * TB375FC: framebuffer "serial" console, scaled 8x16 font (the device has no usable UART).
++ * Ported from ios-sweet xnu/patches/0003-sweet-framebuffer-serial-console.patch.
++ * stage0 describes LK's top OVL layer in the ADT node "tb375fc-fbcon":
++ *   reg = <phys size>, width, height, stride (bytes, 32bpp), scale.
++ * Lines wrap to the top instead of scrolling (no slow reads of uncached memory); the line
++ * after the cursor is kept blank so the newest output is easy to find.
++ */
++extern unsigned char iso_font[256 * 16];
++#define TBCON_FG        0xffffffffu
++#define TBCON_BG        0xff000000u
++static volatile uint32_t *tbcon_base;
++/* Postmortem ring in DRAM outside XNU's window (stage0 reads it after a watchdog reset):
++ * [0] "TBRG", [1] data size, [2] bytes written so far, [3] 0, then the data. */
++static volatile uint32_t *tbcon_ring;
++static uint32_t tbcon_width, tbcon_height, tbcon_stride, tbcon_scale = 3;
++static uint32_t tbcon_cols, tbcon_rows, tbcon_col, tbcon_row;
++
++static void
++tbcon_clear_row(uint32_t row)
++{
++	for (uint32_t y = row * 16 * tbcon_scale; y < (row + 1) * 16 * tbcon_scale; y++) {
++		volatile uint32_t *line = tbcon_base + y * (tbcon_stride / 4);
++		for (uint32_t x = 0; x < tbcon_width; x++) {
++			line[x] = TBCON_BG;
++		}
++	}
++}
++
++static void
++tbcon_newline(void)
++{
++	tbcon_col = 0;
++	tbcon_row = (tbcon_row + 1) % tbcon_rows;
++	tbcon_clear_row(tbcon_row);
++	tbcon_clear_row((tbcon_row + 1) % tbcon_rows);
++}
++
++static uint64_t tbcon_phys, tbcon_size;
++
++static void
++tbcon_init(void)
++{
++	if (tbcon_base == NULL) {
++		return; /* mapped later by tb375fc_fbcon_late(): too large for the early io_map */
++	}
++	tbcon_cols = tbcon_width / (8 * tbcon_scale);
++	tbcon_rows = tbcon_height / (16 * tbcon_scale);
++	tbcon_col = tbcon_row = 0;
++	for (uint32_t r = 0; r < tbcon_rows; r++) {
++		tbcon_clear_row(r);
++	}
++}
++
++static unsigned int
++tbcon_transmit_ready(void)
++{
++	return 1;
++}
++
++static void
++tbcon_transmit_data(uint8_t c)
++{
++	if (tbcon_ring != NULL) {
++		uint32_t head = tbcon_ring[2];
++		((volatile uint8_t *)(tbcon_ring + 4))[head % tbcon_ring[1]] = c;
++		tbcon_ring[2] = head + 1;
++	}
++	if (tbcon_base == NULL) {
++		return;
++	}
++	if (c == '\r') {
++		tbcon_col = 0;
++		return;
++	}
++	if (c == '\n') {
++		tbcon_newline();
++		return;
++	}
++	if (tbcon_col >= tbcon_cols) {
++		tbcon_newline();
++	}
++	const unsigned char *glyph = iso_font + c * 16;
++	uint32_t x0 = tbcon_col * 8 * tbcon_scale, y0 = tbcon_row * 16 * tbcon_scale;
++	for (uint32_t gy = 0; gy < 16; gy++) {
++		for (uint32_t sy = 0; sy < tbcon_scale; sy++) {
++			volatile uint32_t *line = tbcon_base + (y0 + gy * tbcon_scale + sy) * (tbcon_stride / 4) + x0;
++			for (uint32_t gx = 0; gx < 8; gx++) {
++				uint32_t px = (glyph[gy] & (1u << gx)) ? TBCON_FG : TBCON_BG;
++				for (uint32_t sx = 0; sx < tbcon_scale; sx++) {
++					line[gx * tbcon_scale + sx] = px;
++				}
++			}
++		}
++	}
++	tbcon_col++;
++}
++
++static unsigned int
++tbcon_receive_ready(void)
++{
++	return 0;
++}
++
++static uint8_t
++tbcon_receive_data(void)
++{
++	return 0;
++}
++
++SECURITY_READ_ONLY_LATE(static struct pe_serial_functions) tb375fc_fbcon_serial_functions =
++{
++	.init = tbcon_init,
++	.transmit_ready = tbcon_transmit_ready,
++	.transmit_data = tbcon_transmit_data,
++	.receive_ready = tbcon_receive_ready,
++	.receive_data = tbcon_receive_data,
++	.device = SERIAL_TB375FC_FBCON
++};
++
++static void
++tbcon_probe(void)
++{
++	DTEntry entry;
++	uint64_t const *reg;
++	uint32_t const *val;
++	unsigned int size;
++
++	if (SecureDTFindEntry("name", "tb375fc-fbcon", &entry) != kSuccess ||
++	    SecureDTGetProperty(entry, "reg", (void const **)&reg, &size) != kSuccess || size < 16) {
++		return;
++	}
++	if (SecureDTGetProperty(entry, "width", (void const **)&val, &size) == kSuccess) {
++		tbcon_width = *val;
++	}
++	if (SecureDTGetProperty(entry, "height", (void const **)&val, &size) == kSuccess) {
++		tbcon_height = *val;
++	}
++	if (SecureDTGetProperty(entry, "stride", (void const **)&val, &size) == kSuccess) {
++		tbcon_stride = *val;
++	}
++	if (SecureDTGetProperty(entry, "scale", (void const **)&val, &size) == kSuccess && *val >= 1 && *val <= 8) {
++		tbcon_scale = *val;
++	}
++	if (!tbcon_width || !tbcon_height || tbcon_stride < tbcon_width * 4 ||
++	    tbcon_width < 8 * tbcon_scale || tbcon_height < 32 * tbcon_scale) {
++		return;
++	}
++	/* A 21.6 MB ml_io_map_wcomb here, in serial_init, ended XNU right after do_cacheid
++	 * (devloop 20261107T154233Z); the video console maps the same buffer later from
++	 * PE_init_iokit. Register now, map there. */
++	if (SecureDTGetProperty(entry, "ring", (void const **)&val, &size) == kSuccess && size == 16) {
++		uint64_t const *ring = (uint64_t const *)val;
++		/* 64 KiB: small enough for the early io_map, unlike the framebuffer */
++		volatile uint32_t *r = (volatile uint32_t *)ml_io_map(ring[0], ring[1]);
++		if (r != NULL && r[0] == 0x54425247u && r[1] == ring[1] - 16) {
++			tbcon_ring = r;
++		}
++	}
++	tbcon_phys = reg[0];
++	tbcon_size = reg[1];
++	register_serial_functions(&tb375fc_fbcon_serial_functions);
++}
++
++void tb375fc_fbcon_late(void);
++void
++tb375fc_fbcon_late(void)
++{
++	if (tbcon_phys == 0 || tbcon_base != NULL) {
++		return;
++	}
++	/* as initialize_screen() maps the boot framebuffer; ml_io_map_wcomb() could not find
++	 * 21.6 MB of kernel VA (kmem_alloc failed with 3, devloop 20261107T154534Z) */
++	tbcon_base = (volatile uint32_t *)ml_io_map_unmappable(tbcon_phys, round_page(tbcon_size), 0x6 /* VM_WIMG_WCOMB, osfmk/arm/memory_types.h */);
++	tbcon_init();
++}
++
+ #if HIBERNATION
+ /**
+  * Transitions the serial driver into a mode that can be run in the hibernation
+@@ -777,6 +956,8 @@ serial_init(void)
+ 
+ 	PE_parse_boot_argn("disable-uart-irq", &disable_uart_irq, sizeof(disable_uart_irq));
+ 
++	tbcon_probe();
++
+ #ifdef PI3_UART
+ 	if (SecureDTFindEntry("name", "gpio", &entryP) == kSuccess) {
+ 		SecureDTGetProperty(entryP, "reg", (void const **)&reg_prop, &prop_size);
+diff --git a/pexpert/pexpert/arm/protos.h b/pexpert/pexpert/arm/protos.h
+index 404b50b..27905f9 100644
+--- a/pexpert/pexpert/arm/protos.h
++++ b/pexpert/pexpert/arm/protos.h
+@@ -47,7 +47,8 @@ typedef enum serial_device {
+ 	SERIAL_DOCKCHANNEL=0x2,
+ 	SERIAL_PI3_UART=0x4,
+ 	SERIAL_VMAPPLE_UART=0x8,
+-	SERIAL_DCC_UART=0x10
++	SERIAL_DCC_UART=0x10,
++	SERIAL_TB375FC_FBCON=0x20
+ } serial_device_t;
+ 
+ kern_return_t serial_irq_enable(serial_device_t device);
